@@ -1,0 +1,138 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+    - goimports
+
+linters:
+  default: none
+  enable:
+    # Correctness, nil/type safety & bug detection
+    - errcheck
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - nilerr
+    - nilnil
+    - nilnesserr
+    - bodyclose
+    - noctx
+    - contextcheck
+    - durationcheck
+    - makezero
+    - wastedassign
+    - copyloopvar
+    - exhaustive
+    - forcetypeassert
+    - fatcontext
+    - errchkjson
+    - reassign
+    - recvcheck
+    - gocheckcompilerdirectives
+    - predeclared
+    # Security & hardening
+    - gosec
+    - asciicheck
+    - bidichk
+    # Error semantics
+    - errname
+    - errorlint
+    # Idiomatic Go, performance & documentation rigor
+    - gocritic
+    - revive
+    - prealloc
+    - perfsprint
+    - modernize
+    - intrange
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - usetesting
+    - exptostd
+    - misspell
+    - dupword
+    - godot
+    - whitespace
+    - nolintlint
+    - thelper
+    - tparallel
+    - testableexamples
+    - canonicalheader
+    - forbidigo
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    staticcheck:
+      checks:
+        - all
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+        - opinionated
+      settings:
+        hugeParam:
+          sizeThreshold: 256
+    revive:
+      enable-all-rules: false
+      rules:
+        - name: exported
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: if-return
+        - name: increment-decrement
+        - name: var-naming
+        - name: var-declaration
+        - name: range
+        - name: receiver-naming
+        - name: time-naming
+        - name: unexported-return
+        - name: indent-error-flow
+        - name: errorf
+        - name: empty-block
+        - name: superfluous-else
+        - name: unreachable-code
+        - name: redefines-builtin-id
+    exhaustive:
+      default-signifies-exhaustive: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    gosec:
+      excludes:
+        - G115 # Explicit bounded pixel/coordinate integer casts verified by callers
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+          - forcetypeassert
+          - perfsprint
+          - prealloc
+          - revive
+          - godot
+          - tparallel
+          - gocritic
+      - path: example_test\.go
+        linters:
+          - forbidigo

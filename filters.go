@@ -12,15 +12,24 @@ import (
 // Filter identifies a built-in named image preset usable fluently and via URL `filter=`.
 type Filter string
 
+// Built-in named image filter presets.
 const (
+	// FilterGrayscale converts pixels to Rec.709 grayscale.
 	FilterGrayscale Filter = "grayscale"
-	FilterSepia     Filter = "sepia"
-	FilterInvert    Filter = "invert"
-	FilterWarm      Filter = "warm"
-	FilterCool      Filter = "cool"
-	FilterVivid     Filter = "vivid"
-	FilterVintage   Filter = "vintage"
-	FilterNoir      Filter = "noir"
+	// FilterSepia applies a classic warm sepia tone.
+	FilterSepia Filter = "sepia"
+	// FilterInvert inverts RGB color channels while preserving alpha.
+	FilterInvert Filter = "invert"
+	// FilterWarm applies a subtle warm color temperature lift.
+	FilterWarm Filter = "warm"
+	// FilterCool applies a subtle cool blue color temperature shift.
+	FilterCool Filter = "cool"
+	// FilterVivid boosts color saturation and crisp contrast.
+	FilterVivid Filter = "vivid"
+	// FilterVintage applies muted highlights with gentle sepia warmth.
+	FilterVintage Filter = "vintage"
+	// FilterNoir produces a high-contrast monochrome film look.
+	FilterNoir Filter = "noir"
 )
 
 // ParseFilter parses a filter name (accepting "greyscale" and "negative" aliases).

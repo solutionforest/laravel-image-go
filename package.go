@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"runtime"
@@ -228,18 +229,22 @@ func (m *Manager) Decode(data []byte) (*Image, error) {
 }
 
 // Upload decodes an uploaded file using the Manager's pixel limit and configured Driver.
-func (m *Manager) Upload(upload *web.Upload) (*Image, error) {
+func (m *Manager) Upload(upload *web.Upload) (img *Image, err error) {
 	if upload == nil {
 		return nil, errors.New("image: upload is nil")
 	}
-	f, err := upload.Open()
-	if err != nil {
-		return nil, fmt.Errorf("image: opening upload %s: %w", upload.Name, err)
+	f, openErr := upload.Open()
+	if openErr != nil {
+		return nil, fmt.Errorf("image: opening upload %s: %w", upload.Name, openErr)
 	}
-	defer func() { _ = f.Close() }()
-	data, err := readAllWithLimit(f, maxSourceBytes)
-	if err != nil {
-		return nil, err
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("image: closing upload %s: %w", upload.Name, closeErr)
+		}
+	}()
+	data, readErr := readAllWithLimit(f, maxSourceBytes)
+	if readErr != nil {
+		return nil, readErr
 	}
 	return m.Decode(data)
 }
@@ -286,8 +291,8 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if sig == "" || !Verify(m.cfg.SignKey, sourcePath, transform, sig) {
 		return web.Fail(ErrInvalidSignature)
 	}
-	if err := transform.Validate(m.cfg); err != nil {
-		return web.Fail(err)
+	if valErr := transform.Validate(m.cfg); valErr != nil {
+		return web.Fail(valErr)
 	}
 
 	accept := r.Header.Get("Accept")
@@ -299,19 +304,19 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	}
 
 	sourceDisk := m.resolveDisk(r, m.cfg.SourceDisk)
-	size, err := sourceDisk.Size(r, sourcePath)
-	if err != nil {
-		return web.Fail(mapStorageErr(err))
+	size, sizeErr := sourceDisk.Size(r, sourcePath)
+	if sizeErr != nil {
+		return web.Fail(mapStorageErr(sizeErr))
 	}
 	if size > maxSourceBytes {
 		return web.Fail(ErrTooLarge)
 	}
 	var modUnix int64
-	if modTime, err := sourceDisk.LastModified(r, sourcePath); err == nil {
+	if modTime, modErr := sourceDisk.LastModified(r, sourcePath); modErr == nil {
 		modUnix = modTime.Unix()
 	}
 
-	keyHash := cacheHash(sourcePath, size, modUnix, transform, outFormat, outQuality)
+	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, outQuality)
 	etag := `W/"` + keyHash + `"`
 
 	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
@@ -330,14 +335,14 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	cacheFile := fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, keyHash, outFormat.Extension())
 
 	// Fast path: cache hit
-	if cached, err := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); err == nil {
+	if cached, cacheErr := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); cacheErr == nil {
 		return m.buildResponse(cached, outFormat, etag, varyAccept)
 	}
 
 	// Singleflight deduplication per derivative key
-	val, err, _ := m.flights.Do(cacheFile, func() (any, error) {
+	val, flightErr, _ := m.flights.Do(cacheFile, func() (any, error) {
 		// Re-check cache after winning singleflight
-		if cached, err := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); err == nil {
+		if cached, cacheErr := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); cacheErr == nil {
 			return cached, nil
 		}
 
@@ -350,30 +355,37 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			return nil, r.Context().Err()
 		}
 
-		raw, err := sourceDisk.GetWithLimit(r, sourcePath, maxSourceBytes)
-		if err != nil {
-			return nil, mapStorageErr(err)
+		raw, getErr := sourceDisk.GetWithLimit(r, sourcePath, maxSourceBytes)
+		if getErr != nil {
+			return nil, mapStorageErr(getErr)
 		}
-		img, err := m.Decode(raw)
-		if err != nil {
-			return nil, err
+		img, decErr := m.Decode(raw)
+		if decErr != nil {
+			return nil, decErr
 		}
-		processed, err := transform.ApplyWithLimit(img, m.cfg.MaxPixels)
-		if err != nil {
-			return nil, err
+		processed, applyErr := transform.ApplyWithLimit(img, m.cfg.MaxPixels)
+		if applyErr != nil {
+			return nil, applyErr
 		}
-		encoded, err := processed.Encode(outFormat, outQuality)
-		if err != nil {
-			return nil, err
+		encoded, encErr := processed.Encode(outFormat, outQuality)
+		if encErr != nil {
+			return nil, encErr
 		}
-		_ = cacheDisk.Put(r, cacheFile, encoded)
+		// Best-effort cache write; serving the transformed image must still succeed if caching fails.
+		if putErr := cacheDisk.Put(r, cacheFile, encoded); putErr != nil {
+			return encoded, nil
+		}
 		return encoded, nil
 	})
-	if err != nil {
-		return web.Fail(err)
+	if flightErr != nil {
+		return web.Fail(flightErr)
 	}
 
-	return m.buildResponse(val.([]byte), outFormat, etag, varyAccept)
+	data, ok := val.([]byte)
+	if !ok {
+		return web.Fail(ErrEncode)
+	}
+	return m.buildResponse(data, outFormat, etag, varyAccept)
 }
 
 func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool) *web.Response {
@@ -407,7 +419,7 @@ func (m *Manager) semaphore() chan struct{} {
 	return m.sem
 }
 
-func cacheHash(sourcePath string, size, modUnix int64, t Transform, format Format, quality int) string {
+func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, quality int) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(sourcePath))
 	_, _ = h.Write([]byte{0})
@@ -453,22 +465,14 @@ func mapStorageErr(err error) error {
 	return err
 }
 
-func readAllWithLimit(r interface{ Read([]byte) (int, error) }, limit int64) ([]byte, error) {
-	var out []byte
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			if int64(len(out))+int64(n) > limit {
-				return nil, ErrTooLarge
-			}
-			out = append(out, buf[:n]...)
-		}
-		if err != nil {
-			if errors.Is(err, fs.ErrClosed) || err.Error() == "EOF" {
-				return out, nil
-			}
-			return nil, err
-		}
+func readAllWithLimit(r io.Reader, limit int64) ([]byte, error) {
+	limited := io.LimitReader(r, limit+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
 	}
+	if int64(len(data)) > limit {
+		return nil, ErrTooLarge
+	}
+	return data, nil
 }

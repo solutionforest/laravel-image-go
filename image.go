@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -38,15 +39,25 @@ type Position struct {
 	custom bool
 }
 
+// Named anchor positions for Cover, Contain, and Place.
 var (
-	Center      = Position{name: "center", focalX: 50, focalY: 50}
-	Top         = Position{name: "top", focalX: 50, focalY: 0}
-	Bottom      = Position{name: "bottom", focalX: 50, focalY: 100}
-	Left        = Position{name: "left", focalX: 0, focalY: 50}
-	Right       = Position{name: "right", focalX: 100, focalY: 50}
-	TopLeft     = Position{name: "top-left", focalX: 0, focalY: 0}
-	TopRight    = Position{name: "top-right", focalX: 100, focalY: 0}
-	BottomLeft  = Position{name: "bottom-left", focalX: 0, focalY: 100}
+	// Center anchors at (50%, 50%).
+	Center = Position{name: "center", focalX: 50, focalY: 50}
+	// Top anchors at (50%, 0%).
+	Top = Position{name: "top", focalX: 50, focalY: 0}
+	// Bottom anchors at (50%, 100%).
+	Bottom = Position{name: "bottom", focalX: 50, focalY: 100}
+	// Left anchors at (0%, 50%).
+	Left = Position{name: "left", focalX: 0, focalY: 50}
+	// Right anchors at (100%, 50%).
+	Right = Position{name: "right", focalX: 100, focalY: 50}
+	// TopLeft anchors at (0%, 0%).
+	TopLeft = Position{name: "top-left", focalX: 0, focalY: 0}
+	// TopRight anchors at (100%, 0%).
+	TopRight = Position{name: "top-right", focalX: 100, focalY: 0}
+	// BottomLeft anchors at (0%, 100%).
+	BottomLeft = Position{name: "bottom-left", focalX: 0, focalY: 100}
+	// BottomRight anchors at (100%, 100%).
 	BottomRight = Position{name: "bottom-right", focalX: 100, focalY: 100}
 )
 
@@ -58,7 +69,7 @@ func Focal(x, y float64) Position {
 }
 
 // Ratios returns normalized (fx, fy) in 0.0..1.0.
-func (p Position) Ratios() (float64, float64) {
+func (p Position) Ratios() (fx, fy float64) {
 	if !p.custom && p.name == "" {
 		return 0.5, 0.5
 	}
@@ -122,10 +133,14 @@ func ParsePosition(s string) (Position, error) {
 // Flip represents mirroring direction(s).
 type Flip string
 
+// Supported mirror directions.
 const (
+	// FlipHorizontal mirrors left-to-right.
 	FlipHorizontal Flip = "h"
-	FlipVertical   Flip = "v"
-	FlipBoth       Flip = "hv"
+	// FlipVertical mirrors top-to-bottom.
+	FlipVertical Flip = "v"
+	// FlipBoth mirrors both horizontally and vertically.
+	FlipBoth Flip = "hv"
 )
 
 // ParseFlip parses h, v, or hv.
@@ -254,7 +269,7 @@ func FromBase64(encoded string) (*Image, error) {
 
 // FromPath reads and decodes a local file.
 func FromPath(filePath string) (*Image, error) {
-	data, err := os.ReadFile(filePath)
+	data, err := os.ReadFile(filepath.Clean(filePath))
 	if err != nil {
 		return nil, fmt.Errorf("image: opening %s: %w", filePath, err)
 	}
@@ -271,15 +286,19 @@ func FromReader(r io.Reader) (*Image, error) {
 }
 
 // FromUpload decodes an uploaded file from a Laravel Go request.
-func FromUpload(upload *web.Upload) (*Image, error) {
+func FromUpload(upload *web.Upload) (img *Image, err error) {
 	if upload == nil {
 		return nil, errors.New("image: upload is nil")
 	}
-	f, err := upload.Open()
-	if err != nil {
-		return nil, fmt.Errorf("image: opening upload %s: %w", upload.Name, err)
+	f, openErr := upload.Open()
+	if openErr != nil {
+		return nil, fmt.Errorf("image: opening upload %s: %w", upload.Name, openErr)
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("image: closing upload %s: %w", upload.Name, closeErr)
+		}
+	}()
 	return FromReader(f)
 }
 
@@ -332,7 +351,7 @@ func (img *Image) Height() int {
 }
 
 // Dimensions returns (width, height) in pixels.
-func (img *Image) Dimensions() (int, int) { return img.Width(), img.Height() }
+func (img *Image) Dimensions() (width, height int) { return img.Width(), img.Height() }
 
 // Format returns the target output format.
 func (img *Image) Format() Format { return img.format }
@@ -667,13 +686,26 @@ func (img *Image) Transform(t Transformation) *Image {
 // Encoding, inspection & storage
 // -----------------------------------------------------------------------------
 
+// ToWebP sets the target output format to WebP.
 func (img *Image) ToWebP() *Image { img.format = WebP; return img }
-func (img *Image) ToJPG() *Image  { img.format = JPEG; return img }
+
+// ToJPG sets the target output format to JPEG.
+func (img *Image) ToJPG() *Image { img.format = JPEG; return img }
+
+// ToJPEG is an alias for ToJPG.
 func (img *Image) ToJPEG() *Image { img.format = JPEG; return img }
-func (img *Image) ToPNG() *Image  { img.format = PNG; return img }
-func (img *Image) ToGIF() *Image  { img.format = GIF; return img }
+
+// ToPNG sets the target output format to PNG.
+func (img *Image) ToPNG() *Image { img.format = PNG; return img }
+
+// ToGIF sets the target output format to GIF.
+func (img *Image) ToGIF() *Image { img.format = GIF; return img }
+
+// ToAVIF sets the target output format to AVIF.
 func (img *Image) ToAVIF() *Image { img.format = AVIF; return img }
-func (img *Image) ToBMP() *Image  { img.format = BMP; return img }
+
+// ToBMP sets the target output format to BMP.
+func (img *Image) ToBMP() *Image { img.format = BMP; return img }
 
 // Quality sets lossy encoding quality (clamped to 1..100).
 func (img *Image) Quality(q int) *Image {
@@ -735,7 +767,7 @@ func (img *Image) Save(filePath string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filePath, data, 0o644)
+	return os.WriteFile(filePath, data, 0o600)
 }
 
 // Store encodes and stores the image on disk with a content-hashed filename, returning its path.
@@ -809,7 +841,7 @@ func (img *Image) Response() *web.Response {
 // Pixel helpers
 // -----------------------------------------------------------------------------
 
-func scaledSize(srcW, srcH, maxW, maxH int, allowUpscale bool) (int, int) {
+func scaledSize(srcW, srcH, maxW, maxH int, allowUpscale bool) (dstW, dstH int) {
 	var ratio float64
 	switch {
 	case maxW > 0 && maxH > 0:

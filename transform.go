@@ -15,12 +15,18 @@ import (
 // Fit describes how a dynamic Transform fits an image into requested dimensions.
 type Fit string
 
+// Supported dynamic fit modes.
 const (
+	// FitScaleDown scales proportionally without upscaling (default).
 	FitScaleDown Fit = "scale-down"
-	FitScale     Fit = "scale"
-	FitCover     Fit = "cover"
-	FitContain   Fit = "contain"
-	FitResize    Fit = "resize"
+	// FitScale scales proportionally and may upscale.
+	FitScale Fit = "scale"
+	// FitCover fills the requested dimensions, cropping overflow around pos.
+	FitCover Fit = "cover"
+	// FitContain fits inside the requested dimensions, padding with bg.
+	FitContain Fit = "contain"
+	// FitResize resizes to exact dimensions without preserving aspect ratio.
+	FitResize Fit = "resize"
 )
 
 // ParseFit parses a fit mode string.
@@ -70,24 +76,19 @@ func NewTransform() Transform {
 	return Transform{fit: FitScaleDown, position: Center}
 }
 
+// Width sets the target width in CSS pixels (w).
 func (t Transform) Width(w int) Transform {
-	if w > 0 {
-		t.width = w
-	} else {
-		t.width = 0
-	}
+	t.width = max(0, w)
 	return t
 }
 
+// Height sets the target height in CSS pixels (h).
 func (t Transform) Height(h int) Transform {
-	if h > 0 {
-		t.height = h
-	} else {
-		t.height = 0
-	}
+	t.height = max(0, h)
 	return t
 }
 
+// DPR sets the device pixel ratio in 1..4 (dpr).
 func (t Transform) DPR(dpr int) Transform {
 	if dpr > 1 {
 		t.dpr = dpr
@@ -97,53 +98,63 @@ func (t Transform) DPR(dpr int) Transform {
 	return t
 }
 
+// Fit sets how the image fits into requested dimensions (fit).
 func (t Transform) Fit(fit Fit) Transform {
 	t.fit = fit
 	return t
 }
 
+// Position sets the anchor or focal point for cover/contain (pos).
 func (t Transform) Position(pos Position) Transform {
 	t.position = pos
 	return t
 }
 
+// Crop sets an explicit pre-resize pixel crop rectangle (crop=w,h,x,y).
 func (t Transform) Crop(w, h, x, y int) Transform {
 	r := CropRect{Width: w, Height: h, X: x, Y: y}
 	t.crop = &r
 	return t
 }
 
+// Background sets the background fill color or DominantBackground() (bg).
 func (t Transform) Background(bg Background) Transform {
 	cp := bg
 	t.background = &cp
 	return t
 }
 
+// Rotate sets clockwise rotation in degrees (rot).
 func (t Transform) Rotate(degrees int) Transform {
 	t.rotate = ((degrees % 360) + 360) % 360
 	return t
 }
 
+// Flip sets the mirror direction (flip).
 func (t Transform) Flip(f Flip) Transform {
 	t.flip = f
 	return t
 }
 
+// Sharpen sets unsharp mask strength 1..100 (sharpen).
 func (t Transform) Sharpen(amount int) Transform {
 	t.sharpen = max(0, amount)
 	return t
 }
 
+// Contrast sets contrast adjustment -100..100 (contrast).
 func (t Transform) Contrast(amount int) Transform {
 	t.contrast = amount
 	return t
 }
 
+// Brightness sets brightness adjustment -100..100 (brightness).
 func (t Transform) Brightness(amount int) Transform {
 	t.brightness = amount
 	return t
 }
 
+// Gamma sets gamma correction 0.1..10.0 (gamma).
 func (t Transform) Gamma(value float64) Transform {
 	h := int(math.Round(value * 100.0))
 	if h == 100 || h <= 0 {
@@ -154,21 +165,25 @@ func (t Transform) Gamma(value float64) Transform {
 	return t
 }
 
+// Saturation sets color saturation -100..100 (saturation).
 func (t Transform) Saturation(amount int) Transform {
 	t.saturation = amount
 	return t
 }
 
+// Blur sets Gaussian blur strength 1..100 (blur).
 func (t Transform) Blur(amount int) Transform {
 	t.blur = max(0, amount)
 	return t
 }
 
+// Pixelate sets mosaic block size 1..100 (pixelate).
 func (t Transform) Pixelate(size int) Transform {
 	t.pixelate = max(0, size)
 	return t
 }
 
+// Filter appends a named Filter preset, deduplicating repeated entries (filter).
 func (t Transform) Filter(f Filter) Transform {
 	if !slices.Contains(t.filters, f) {
 		t.filters = append(slices.Clone(t.filters), f)
@@ -176,16 +191,19 @@ func (t Transform) Filter(f Filter) Transform {
 	return t
 }
 
+// Format sets a fixed output format (fm).
 func (t Transform) Format(f Format) Transform {
 	t.format = OutputFormat(f)
 	return t
 }
 
+// AutoFormat enables Accept-header format negotiation (fm=auto).
 func (t Transform) AutoFormat() Transform {
 	t.format = FormatAuto
 	return t
 }
 
+// Quality sets lossy encoding quality 1..100 (q).
 func (t Transform) Quality(q int) Transform {
 	t.quality = q
 	return t
@@ -565,7 +583,7 @@ func (t Transform) Apply(img *Image) (*Image, error) {
 	return t.ApplyWithLimit(img, 0)
 }
 
-func (t Transform) outputDimensions(srcW, srcH, targetW, targetH int) (int, int) {
+func (t Transform) outputDimensions(srcW, srcH, targetW, targetH int) (outW, outH int) {
 	fit := t.fit
 	if fit == "" {
 		fit = FitScaleDown

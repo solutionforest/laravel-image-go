@@ -13,6 +13,8 @@ import (
 
 	"github.com/gen2brain/webp"
 	"golang.org/x/image/bmp"
+
+	// Register WebP decoder for image.Decode and image.DecodeConfig.
 	_ "golang.org/x/image/webp"
 )
 
@@ -48,13 +50,13 @@ type Driver interface {
 type PureGoDriver struct{}
 
 // Dimensions reads image dimensions and format from headers without full pixel decoding.
-func (PureGoDriver) Dimensions(data []byte) (int, int, Format, error) {
-	cfg, name, err := stdimage.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return 0, 0, "", newDecodeError(fmt.Sprintf("could not read image header: %v", err))
+func (PureGoDriver) Dimensions(data []byte) (width, height int, format Format, err error) {
+	cfg, name, decErr := stdimage.DecodeConfig(bytes.NewReader(data))
+	if decErr != nil {
+		return 0, 0, "", newDecodeError(fmt.Sprintf("could not read image header: %v", decErr))
 	}
-	format, err := ParseFormat(name)
-	if err != nil {
+	format, parseErr := ParseFormat(name)
+	if parseErr != nil {
 		return 0, 0, "", newUnsupportedFormatError(name)
 	}
 	return cfg.Width, cfg.Height, format, nil
