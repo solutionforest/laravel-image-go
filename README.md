@@ -17,9 +17,9 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 
 ## Highlights
 
-- **100% Zero-CGO by default (`CGO_ENABLED=0`)** — supports JPEG, PNG, lossy & lossless WebP (`gen2brain/webp`), GIF, and BMP with EXIF auto-orientation and goroutine-parallel color filters.
-- **Laravel PHP 13 fluent parity** — `FromUpload`, `FromStorage`, `FromPath`, `FromBytes`, `FromBase64`, `CoverAt` (anchors & focal points), `Contain` (hex or automatic `DominantBackground()`), `Store` / `StoreAs` / `StorePublicly`, `When` / `Unless`, and `Response()`.
-- **Full dynamic on-the-fly URL engine** — `GET /img/{path...}` mounted on Laravel Go's bare router (no session/CSRF overhead) with crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` WebP negotiation).
+- **100% Zero-CGO by default (`CGO_ENABLED=0`)** — supports JPEG, PNG, lossy & lossless WebP (`gen2brain/webp`), AVIF encode/decode (`gen2brain/avif`), GIF, and BMP with EXIF auto-orientation and goroutine-parallel color filters.
+- **Laravel PHP 13 fluent parity** — `FromUpload`, `FromStorage`, `FromPath`, `FromURL`, `FromBytes`, `FromBase64`, `CoverAt` (anchors & focal points), `Contain` (hex or automatic `DominantBackground()`), `Store` / `StoreAs` / `StorePublicly`, `When` / `Unless`, and `Response()`.
+- **Full dynamic on-the-fly URL engine** — `GET /img/{path...}` mounted on Laravel Go's bare router (no session/CSRF overhead) with crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF → WebP → fallback negotiation).
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, `singleflight` deduplication, `GOMAXPROCS` concurrency limiting, and `image:clear`.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-rust`](https://github.com/solutionforest/laravel-image-rust), so Go and Rust services behind the same CDN generate and verify identical signed URLs.
@@ -35,9 +35,9 @@ Neither official `go.laravel.com` (v0.2) nor `laravel-rust` (v0.2) ships a first
 | Runs natively in Laravel Go (`go.laravel.com`) | No (PHP) | Yes | **Yes** |
 | Fluent Laravel API (`FromUpload`, `FromStorage`, `Store*`, `DominantColor`) | Yes | Yes | **Yes** |
 | Signed `/img/{path...}` with crop, sharpen, contrast & filters | No | No | **Full pipeline** |
-| `fm=auto` (`Accept` WebP negotiation + `Vary: Accept`) | No | No | **Yes** |
+| `fm=auto` (`Accept` AVIF/WebP negotiation + `Vary: Accept`) | No | No | **Yes** |
 | Disk cache + `singleflight` + weak `ETag`/304 + `image:clear` | No | No | **Yes** |
-| Pluggable `Driver` (e.g. `libvips`) & custom `Transformation` hooks | Yes | No | **Yes** |
+| Pluggable `Driver` & custom `Transformation` hooks | Yes | No | **Yes** |
 | Identical signed URL contract with Laravel Rust | No | No | **Yes (shared golden vectors)** |
 
 ---
@@ -116,8 +116,15 @@ c, err := image.FromStorage(ctx, disk, "photos/hero.jpg")
 d, err := image.FromPath("assets/logo.png")
 e, err := image.FromBytes(rawBytes)
 f, err := image.FromBase64("data:image/png;base64,...")
-g := image.NewCanvasWithColor(800, 600, image.RGB(18, 24, 38))
-```
+g, err := image.FromURL("https://images.example.com/hero.jpg") // HTTPS-only, SSRF-guarded
+h, err := image.FromURLWithConfig("https://images.example.com/hero.jpg", image.RemoteConfig{
+	AllowedHosts: []string{"images.example.com", "*.cdn.example.com"},
+	MaxBytes:     16 << 20,
+	Timeout:      5 * time.Second,
+})
+i := image.NewCanvasWithColor(800, 600, image.RGB(18, 24, 38))```
+
+`FromURL` / `FromURLWithConfig` are the fluent API (Laravel PHP `Image::fromUrl` parity). They are not wired into the signed HTTP route in v1. Remote fetching is HTTPS-only by default, honours an optional host allowlist, rejects loopback/private/link-local/metadata addresses (re-checked on every redirect, max 3 hops), caps the body size and duration, and validates the response content type before decoding.
 
 ### Geometry, Crops & Orientation
 ```go
@@ -198,7 +205,7 @@ flowchart LR
 | `blur` | `1..100` | Separable Gaussian blur |
 | `pixelate` | `1..100` | Mosaic block size |
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
-| `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates WebP -> fallback + `Vary: Accept` |
+| `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
 | `q` | `1..100` | Lossy output quality |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
@@ -251,12 +258,15 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`). Names must match `[A-Za-z0-9_.-]+`; definitions may not contain `p`, `s`, or `exp` (set expiry per link instead) |
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 | `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
+| `IMAGE_AVIF_SPEED` | `8` | AVIF encode speed `0` (slowest/best) .. `10` (fastest); mirrors the Rust sibling |
+
+> **Progressive JPEG / interlaced PNG:** not supported. The pure-Go stdlib encoders (`image/jpeg`, `image/png`) cannot emit progressive or interlaced output, so no `IMAGE_PROGRESSIVE` option is offered. Use a custom `Driver` (e.g. a future `libvips` backend) if you need it.
 
 ---
 
 ## Custom Drivers & Transformations
 
-Swap in a custom codec backend (such as `libvips` via `cshum/vipsgen`) by implementing `image.Driver`, or hook custom pixel algorithms via `image.Transformation`:
+Swap in a custom codec backend by implementing `image.Driver`, or hook custom pixel algorithms via `image.Transformation`:
 
 ```go
 img.Transform(image.TransformationFunc(func(n *stdimage.NRGBA) error {
@@ -266,6 +276,8 @@ img.Transform(image.TransformationFunc(func(n *stdimage.NRGBA) error {
 	return nil
 }))
 ```
+
+> **`libvips` is planned, not bundled.** This module ships only the zero-CGO pure-Go driver. A `libvips` backend (`cshum/vipsgen`, behind a `-tags vips` build tag) is a planned follow-up and is **not** in this version; implementing `image.Driver` yourself is the supported extension point today.
 
 ---
 
