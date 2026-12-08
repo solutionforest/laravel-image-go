@@ -2,11 +2,14 @@ package image_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -252,5 +255,161 @@ func TestStorageHelpersLoadAndPrivateCacheControl(t *testing.T) {
 	}
 	if _, upErr := image.From(ctx).Upload(nil); upErr == nil {
 		t.Fatal("expected error for nil Manager.Upload")
+	}
+}
+
+func TestExpiryPresetsCacheEquivalenceAndPresetsOnly(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const key = "solutionforest-go-test-key-32bytes"
+	presets := image.Presets{"thumb": "w=120&h=120&fit=cover&fm=png"}
+
+	build := func(presetsOnly bool) *laravel.App {
+		t.Helper()
+		pkg := image.New(func(cfg *image.Config) {
+			cfg.SignKey = key
+			cfg.MaxDimension = 1000
+			cfg.MaxPixels = 1_000_000
+			cfg.Presets = presets
+			cfg.PresetsOnly = presetsOnly
+		})
+		app, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				"APP_DEBUG":       "true",
+				"FILESYSTEM_DISK": "local",
+			}),
+			Packages: []laravel.Package{pkg},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New: %v", err)
+		}
+		t.Cleanup(func() { _ = app.Close() })
+		return app
+	}
+
+	app := build(false)
+	ctx := app.Context(context.Background())
+	seedPNG, err := image.NewCanvasWithColor(400, 200, image.RGB(90, 40, 200)).ToPNG().Bytes()
+	if err != nil {
+		t.Fatalf("encode seed: %v", err)
+	}
+	if putErr := storage.From(ctx).Put(ctx, "photos/hero.png", seedPNG); putErr != nil {
+		t.Fatalf("put seed: %v", putErr)
+	}
+
+	get := func(a *laravel.App, url string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+url, nil))
+		return rec
+	}
+
+	now := time.Now().Unix()
+	base := image.NewTransform().Width(120).Height(120).Fit(image.FitCover).Format(image.PNG)
+
+	expired, _ := image.SignedURLUntil("/img", key, "photos/hero.png", base, now-60)
+	if rec := get(app, expired); rec.Code != http.StatusForbidden {
+		t.Fatalf("expired URL = %d, want 403", rec.Code)
+	}
+
+	future := now + 3600
+	valid, _ := image.SignedURLUntil("/img", key, "photos/hero.png", base, future)
+	tampered := strings.Replace(valid, fmt.Sprintf("exp=%d", future), fmt.Sprintf("exp=%d", future+3600), 1)
+	if rec := get(app, tampered); rec.Code != http.StatusForbidden {
+		t.Fatalf("tampered exp = %d, want 403", rec.Code)
+	}
+
+	recValid := get(app, valid)
+	if recValid.Code != http.StatusOK {
+		t.Fatalf("valid expiring URL = %d: %s", recValid.Code, recValid.Body.String())
+	}
+	cc := recValid.Header().Get("Cache-Control")
+	_, after, _ := strings.Cut(cc, "max-age=")
+	maxAge, _, _ := strings.Cut(after, ",")
+	if age, _ := strconv.Atoi(maxAge); int64(age) > 3600 {
+		t.Fatalf("Cache-Control max-age %d must not run past exp", age)
+	}
+
+	mgr := image.From(ctx)
+	presetURL, err := mgr.PresetURL("photos/hero.png", "thumb", image.NewTransform())
+	if err != nil {
+		t.Fatalf("PresetURL: %v", err)
+	}
+	explicitURL, err := image.URL(ctx, "photos/hero.png", base)
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	recPreset := get(app, presetURL)
+	recExplicit := get(app, explicitURL)
+	if recPreset.Code != http.StatusOK || recExplicit.Code != http.StatusOK {
+		t.Fatalf("preset=%d explicit=%d", recPreset.Code, recExplicit.Code)
+	}
+	if recPreset.Header().Get("ETag") != recExplicit.Header().Get("ETag") {
+		t.Fatalf("preset ETag %q != explicit ETag %q", recPreset.Header().Get("ETag"), recExplicit.Header().Get("ETag"))
+	}
+	cacheKey := strings.TrimSuffix(strings.TrimPrefix(recPreset.Header().Get("ETag"), `W/"`), `"`)
+	if _, getErr := storage.From(ctx).Get(ctx, ".image-cache/photos/hero.png/"+cacheKey+".png"); getErr != nil {
+		t.Fatalf("preset-populated cache file missing: %v", getErr)
+	}
+
+	// Unknown preset -> 400.
+	if rec := get(app, "/img/photos/hero.png?p=nope&s=00000000000000000000000000000000"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown preset = %d, want 400", rec.Code)
+	}
+
+	// srcset helpers.
+	srcset, err := mgr.Srcset("photos/hero.png", base, nil)
+	if err != nil || !strings.Contains(srcset, " 320w") || !strings.Contains(srcset, " 1280w") {
+		t.Fatalf("Srcset = %q, %v", srcset, err)
+	}
+	srcsetDPR, err := mgr.SrcsetDPR("photos/hero.png", base, []int{1, 2, 3})
+	if err != nil || !strings.Contains(srcsetDPR, " 1x") || !strings.Contains(srcsetDPR, " 3x") {
+		t.Fatalf("SrcsetDPR = %q, %v", srcsetDPR, err)
+	}
+
+	// Presets-only mode accepts a preset but rejects raw visual params -> 400.
+	strict := build(true)
+	strictCtx := strict.Context(context.Background())
+	strictMgr := image.From(strictCtx)
+	strictPreset, err := strictMgr.PresetURL("photos/hero.png", "thumb", image.NewTransform())
+	if err != nil {
+		t.Fatalf("strict PresetURL: %v", err)
+	}
+	if rec := get(strict, strictPreset); rec.Code != http.StatusOK {
+		t.Fatalf("presets-only preset URL = %d", rec.Code)
+	}
+	if rec := get(strict, "/img/photos/hero.png?p=thumb&w=300&s=00000000000000000000000000000000"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("presets-only raw param = %d, want 400", rec.Code)
+	}
+	if rec := get(strict, "/img/photos/hero.png?w=300&s=00000000000000000000000000000000"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("presets-only no-preset = %d, want 400", rec.Code)
+	}
+}
+
+func TestValidatePresetsRejectsUnsafeDefinitions(t *testing.T) {
+	t.Parallel()
+	cases := map[string]image.Presets{
+		"exp in preset":     {"thumb": "w=100&exp=4102444800"},
+		"signature":         {"thumb": "w=100&s=abc"},
+		"nested":            {"a": "p=b", "b": "w=1"},
+		"unsafe name":       {"th umb": "w=100"},
+		"name with amp":     {"a&w=9": "w=100"},
+		"duplicate param":   {"thumb": "w=100&w=200"},
+		"unknown parameter": {"thumb": "zoom=2"},
+	}
+	for name, presets := range cases {
+		cfg := image.DefaultConfig()
+		cfg.Presets = presets
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: Validate() = nil, want error", name)
+		}
+	}
+	cfg := image.DefaultConfig()
+	cfg.Presets = image.Presets{"thumb_v2.sm-1": "w=100&h=100&fit=cover"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid preset rejected: %v", err)
+	}
+	if _, err := image.ParsePresets("bad name=w=1"); err == nil {
+		t.Fatal("ParsePresets accepted an unsafe name")
 	}
 }

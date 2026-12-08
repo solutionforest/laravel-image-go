@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"slices"
@@ -69,7 +70,12 @@ type Transform struct {
 	filters         []Filter
 	format          OutputFormat
 	quality         int
+	expiresAt       int64 // optional unix expiry bound into the HMAC (exp); 0 means unset
 }
+
+// Presets maps a preset name to a canonical query string such as "w=200&h=200&fit=cover&fm=auto".
+// It backs the optional `IMAGE_PRESETS` configuration and the `p=` URL parameter.
+type Presets map[string]string
 
 // NewTransform creates an identity Transform.
 func NewTransform() Transform {
@@ -215,8 +221,24 @@ func (t Transform) OutputFormat() OutputFormat { return t.format }
 // OutputQuality returns the configured URL q= setting (0 if unset).
 func (t Transform) OutputQuality() int { return t.quality }
 
+// ExpiresAt sets the signed URL expiry as a unix timestamp (exp), or clears it when unix is 0.
+// The value is bound into the HMAC; the dynamic route rejects the link with 403 once it passes.
+func (t Transform) ExpiresAt(unix int64) Transform {
+	t.expiresAt = max(0, unix)
+	return t
+}
+
+// Expiry returns the configured expiry unix timestamp and whether one is set.
+func (t Transform) Expiry() (int64, bool) { return t.expiresAt, t.expiresAt > 0 }
+
 // Query serializes t in canonical parameter order, omitting default values.
-func (t Transform) Query() string {
+func (t Transform) Query() string { return t.queryWith(true) }
+
+// CacheQuery serializes t like Query but omits `exp`, so a derivative is cached once regardless
+// of the link's expiry. Presets are already expanded in t, so preset and explicit URLs match.
+func (t Transform) CacheQuery() string { return t.queryWith(false) }
+
+func (t Transform) queryWith(includeExp bool) string {
 	var b strings.Builder
 	push := func(k, v string) {
 		if b.Len() > 0 {
@@ -288,18 +310,44 @@ func (t Transform) Query() string {
 	if t.quality > 0 {
 		push("q", strconv.Itoa(t.quality))
 	}
+	if includeExp && t.expiresAt > 0 {
+		push("exp", strconv.FormatInt(t.expiresAt, 10))
+	}
 
 	return b.String()
+}
+
+// paramOrder is the canonical serialization order shared with solutionforest/laravel-image-rust.
+var paramOrder = []string{
+	"w", "h", "dpr", "fit", "pos", "crop", "bg", "rot", "flip", "sharpen",
+	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
+	"filter", "fm", "q", "exp",
+}
+
+func knownParam(key string) bool {
+	return slices.Contains(paramOrder, key)
 }
 
 // ParseTransform parses a raw query string into a Transform and optional signature ("s").
 // Unknown, duplicate, malformed, or out-of-range parameters return ErrInvalidParameter.
 func ParseTransform(rawQuery string) (Transform, string, error) {
+	return ParseTransformWithPresets(rawQuery, nil, false)
+}
+
+// ParseTransformWithPresets parses a raw query string, expanding a `p=<name>` preset from presets
+// before validating. Explicit parameters override the preset. When presetsOnly is true, only `p`,
+// `s`, and `exp` are accepted, so a public site cannot mint unbounded signed visual variants.
+// Unknown, duplicate, malformed, or out-of-range parameters return ErrInvalidParameter.
+func ParseTransformWithPresets(rawQuery string, presets Presets, presetsOnly bool) (Transform, string, error) {
 	t := NewTransform()
-	var sig string
+	var sig, preset string
 	if rawQuery == "" {
+		if presetsOnly {
+			return Transform{}, "", newInvalidParamError("presets-only mode requires a p= preset")
+		}
 		return t, "", nil
 	}
+	explicit := make(map[string]string)
 	seen := make(map[string]struct{})
 
 	for pair := range strings.SplitSeq(rawQuery, "&") {
@@ -321,140 +369,283 @@ func ParseTransform(rawQuery string) (Transform, string, error) {
 		seen[key] = struct{}{}
 
 		switch key {
-		case "w":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v <= 0 {
-				return Transform{}, "", newInvalidParamError("w must be a positive integer")
-			}
-			t.width = v
-		case "h":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v <= 0 {
-				return Transform{}, "", newInvalidParamError("h must be a positive integer")
-			}
-			t.height = v
-		case "dpr":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < 1 || v > 4 {
-				return Transform{}, "", newInvalidParamError("dpr must be between 1 and 4")
-			}
-			if v > 1 {
-				t.dpr = v
-			}
-		case "fit":
-			f, err := ParseFit(val)
-			if err != nil {
-				return Transform{}, "", err
-			}
-			t.fit = f
-		case "pos":
-			p, err := ParsePosition(val)
-			if err != nil {
-				return Transform{}, "", err
-			}
-			t.position = p
-		case "crop":
-			r, err := ParseCropRect(val)
-			if err != nil {
-				return Transform{}, "", err
-			}
-			t.crop = &r
-		case "bg":
-			bg, err := ParseBackground(val)
-			if err != nil {
-				return Transform{}, "", err
-			}
-			t.background = &bg
-		case "rot":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < -359 || v > 359 {
-				return Transform{}, "", newInvalidParamError("rot must be between -359 and 359")
-			}
-			t.rotate = ((v % 360) + 360) % 360
-		case "flip":
-			f, err := ParseFlip(val)
-			if err != nil {
-				return Transform{}, "", err
-			}
-			t.flip = f
-		case "sharpen":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < 1 || v > 100 {
-				return Transform{}, "", newInvalidParamError("sharpen must be between 1 and 100")
-			}
-			t.sharpen = v
-		case "contrast":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < -100 || v > 100 {
-				return Transform{}, "", newInvalidParamError("contrast must be between -100 and 100")
-			}
-			t.contrast = v
-		case "brightness":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < -100 || v > 100 {
-				return Transform{}, "", newInvalidParamError("brightness must be between -100 and 100")
-			}
-			t.brightness = v
-		case "gamma":
-			g, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
-			if err != nil || math.IsNaN(g) || math.IsInf(g, 0) || g < 0.1 || g > 10.0 {
-				return Transform{}, "", newInvalidParamError("gamma must be between 0.1 and 10.0")
-			}
-			h := int(math.Round(g * 100.0))
-			if h != 100 {
-				t.gammaHundredths = h
-			}
-		case "saturation":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < -100 || v > 100 {
-				return Transform{}, "", newInvalidParamError("saturation must be between -100 and 100")
-			}
-			t.saturation = v
-		case "blur":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < 1 || v > 100 {
-				return Transform{}, "", newInvalidParamError("blur must be between 1 and 100")
-			}
-			t.blur = v
-		case "pixelate":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < 1 || v > 100 {
-				return Transform{}, "", newInvalidParamError("pixelate must be between 1 and 100")
-			}
-			t.pixelate = v
-		case "filter":
-			for part := range strings.SplitSeq(val, ",") {
-				if strings.TrimSpace(part) == "" {
-					return Transform{}, "", newInvalidParamError("filter list contains an empty entry")
-				}
-				f, err := ParseFilter(part)
-				if err != nil {
-					return Transform{}, "", err
-				}
-				if !slices.Contains(t.filters, f) {
-					t.filters = append(t.filters, f)
-				}
-			}
-		case "fm":
-			fm, err := ParseOutputFormat(val)
-			if err != nil {
-				return Transform{}, "", err
-			}
-			t.format = fm
-		case "q":
-			v, err := strconv.Atoi(strings.TrimSpace(val))
-			if err != nil || v < 1 || v > 100 {
-				return Transform{}, "", newInvalidParamError("q must be between 1 and 100")
-			}
-			t.quality = v
 		case "s":
 			sig = val
+		case "p":
+			if strings.TrimSpace(val) == "" {
+				return Transform{}, "", newInvalidParamError("preset name must not be empty")
+			}
+			preset = strings.TrimSpace(val)
 		default:
-			return Transform{}, "", newInvalidParamError(fmt.Sprintf("unknown image parameter %q", key))
+			if !knownParam(key) {
+				return Transform{}, "", newInvalidParamError(fmt.Sprintf("unknown image parameter %q", key))
+			}
+			explicit[key] = val
+		}
+	}
+
+	if presetsOnly {
+		if preset == "" {
+			return Transform{}, "", newInvalidParamError("presets-only mode requires a p= preset")
+		}
+		for key := range explicit {
+			if key != "exp" {
+				return Transform{}, "", newInvalidParamError(fmt.Sprintf("presets-only mode rejects parameter %q; use a named preset", key))
+			}
+		}
+	}
+
+	merged := make(map[string]string)
+	if preset != "" {
+		presetQuery, ok := presets[preset]
+		if !ok {
+			return Transform{}, "", newInvalidParamError(fmt.Sprintf("unknown preset %q", preset))
+		}
+		presetParams, err := parsePresetDefinition(presetQuery)
+		if err != nil {
+			return Transform{}, "", err
+		}
+		maps.Copy(merged, presetParams)
+	}
+	maps.Copy(merged, explicit)
+
+	for _, key := range paramOrder {
+		if val, ok := merged[key]; ok {
+			if err := applyParam(&t, key, val); err != nil {
+				return Transform{}, "", err
+			}
 		}
 	}
 
 	return t, sig, nil
+}
+
+func parsePresetDefinition(query string) (map[string]string, error) {
+	params := make(map[string]string)
+	for pair := range strings.SplitSeq(strings.TrimSpace(query), "&") {
+		if pair == "" {
+			continue
+		}
+		rawKey, rawVal, ok := strings.Cut(pair, "=")
+		if !ok {
+			return nil, newInvalidParamError(fmt.Sprintf("preset parameter %q is missing =value", pair))
+		}
+		key := strings.TrimSpace(rawKey)
+		if key == "p" {
+			return nil, newInvalidParamError("a preset may not reference another preset")
+		}
+		if key == "s" {
+			return nil, newInvalidParamError("a preset may not contain a signature")
+		}
+		if key == "exp" {
+			return nil, newInvalidParamError("a preset may not contain exp; set expiry per link with SignedURLUntil")
+		}
+		if !knownParam(key) {
+			return nil, newInvalidParamError(fmt.Sprintf("unknown preset parameter %q", key))
+		}
+		if _, dup := params[key]; dup {
+			return nil, newInvalidParamError(fmt.Sprintf("duplicate preset parameter %q", key))
+		}
+		val, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			return nil, newInvalidParamError(fmt.Sprintf("invalid encoding for preset parameter %q", key))
+		}
+		params[key] = val
+	}
+	return params, nil
+}
+
+func applyParam(t *Transform, key, val string) error {
+	switch key {
+	case "w":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v <= 0 {
+			return newInvalidParamError("w must be a positive integer")
+		}
+		t.width = v
+	case "h":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v <= 0 {
+			return newInvalidParamError("h must be a positive integer")
+		}
+		t.height = v
+	case "dpr":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < 1 || v > 4 {
+			return newInvalidParamError("dpr must be between 1 and 4")
+		}
+		if v > 1 {
+			t.dpr = v
+		}
+	case "fit":
+		f, err := ParseFit(val)
+		if err != nil {
+			return err
+		}
+		t.fit = f
+	case "pos":
+		p, err := ParsePosition(val)
+		if err != nil {
+			return err
+		}
+		t.position = p
+	case "crop":
+		r, err := ParseCropRect(val)
+		if err != nil {
+			return err
+		}
+		t.crop = &r
+	case "bg":
+		bg, err := ParseBackground(val)
+		if err != nil {
+			return err
+		}
+		t.background = &bg
+	case "rot":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < -359 || v > 359 {
+			return newInvalidParamError("rot must be between -359 and 359")
+		}
+		t.rotate = ((v % 360) + 360) % 360
+	case "flip":
+		f, err := ParseFlip(val)
+		if err != nil {
+			return err
+		}
+		t.flip = f
+	case "sharpen":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < 1 || v > 100 {
+			return newInvalidParamError("sharpen must be between 1 and 100")
+		}
+		t.sharpen = v
+	case "contrast":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < -100 || v > 100 {
+			return newInvalidParamError("contrast must be between -100 and 100")
+		}
+		t.contrast = v
+	case "brightness":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < -100 || v > 100 {
+			return newInvalidParamError("brightness must be between -100 and 100")
+		}
+		t.brightness = v
+	case "gamma":
+		g, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		if err != nil || math.IsNaN(g) || math.IsInf(g, 0) || g < 0.1 || g > 10.0 {
+			return newInvalidParamError("gamma must be between 0.1 and 10.0")
+		}
+		h := int(math.Round(g * 100.0))
+		if h != 100 {
+			t.gammaHundredths = h
+		}
+	case "saturation":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < -100 || v > 100 {
+			return newInvalidParamError("saturation must be between -100 and 100")
+		}
+		t.saturation = v
+	case "blur":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < 1 || v > 100 {
+			return newInvalidParamError("blur must be between 1 and 100")
+		}
+		t.blur = v
+	case "pixelate":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < 1 || v > 100 {
+			return newInvalidParamError("pixelate must be between 1 and 100")
+		}
+		t.pixelate = v
+	case "filter":
+		for part := range strings.SplitSeq(val, ",") {
+			if strings.TrimSpace(part) == "" {
+				return newInvalidParamError("filter list contains an empty entry")
+			}
+			f, err := ParseFilter(part)
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(t.filters, f) {
+				t.filters = append(t.filters, f)
+			}
+		}
+	case "fm":
+		fm, err := ParseOutputFormat(val)
+		if err != nil {
+			return err
+		}
+		t.format = fm
+	case "q":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < 1 || v > 100 {
+			return newInvalidParamError("q must be between 1 and 100")
+		}
+		t.quality = v
+	case "exp":
+		v, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+		if err != nil || v <= 0 {
+			return newInvalidParamError("exp must be a positive unix timestamp")
+		}
+		t.expiresAt = v
+	default:
+		return newInvalidParamError(fmt.Sprintf("unknown image parameter %q", key))
+	}
+	return nil
+}
+
+// validPresetName reports whether name is non-empty and only uses URL-safe [A-Za-z0-9_.-]
+// characters, so `p=<name>` never needs escaping and Rust/Go build identical URLs.
+func validPresetName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidatePresets checks every preset name and definition: names must match [A-Za-z0-9_.-]+
+// and definitions may only contain known visual parameters (no p, s, exp, or duplicates).
+func ValidatePresets(presets Presets) error {
+	for name := range presets {
+		if !validPresetName(name) {
+			return newInvalidParamError(fmt.Sprintf("preset name %q must match [A-Za-z0-9_.-]+", name))
+		}
+		if _, _, err := ParseTransformWithPresets("p="+name, presets, false); err != nil {
+			return fmt.Errorf("preset %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// ParsePresets parses a semicolon-separated `name=query` preset list (IMAGE_PRESETS).
+func ParsePresets(raw string) (Presets, error) {
+	presets := Presets{}
+	for entry := range strings.SplitSeq(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		name, query, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, newInvalidParamError("IMAGE_PRESETS entries must be name=query pairs")
+		}
+		name = strings.TrimSpace(name)
+		if !validPresetName(name) {
+			return nil, newInvalidParamError(fmt.Sprintf("IMAGE_PRESETS name %q must match [A-Za-z0-9_.-]+", name))
+		}
+		if _, dup := presets[name]; dup {
+			return nil, newInvalidParamError(fmt.Sprintf("duplicate preset %q", name))
+		}
+		presets[name] = strings.TrimSpace(query)
+	}
+	return presets, nil
 }
 
 // Validate checks dimension, DPR, quality, and pixel guardrails against cfg.
@@ -667,6 +858,35 @@ func SignedURL(routePrefix, key, rawPath string, t Transform) (string, error) {
 		return fmt.Sprintf("%s/%s?s=%s", prefix, norm, sig), nil
 	}
 	return fmt.Sprintf("%s/%s?%s&s=%s", prefix, norm, q, sig), nil
+}
+
+// SignedURLUntil constructs a signed URL path bound to a unix expiry (`exp`). The dynamic route
+// returns 403 after expiresAt and caps Cache-Control max-age to the remaining lifetime.
+func SignedURLUntil(routePrefix, key, rawPath string, t Transform, expiresAt int64) (string, error) {
+	return SignedURL(routePrefix, key, rawPath, t.ExpiresAt(expiresAt))
+}
+
+// SignedPresetURL constructs a `p=<preset>` signed URL. The signature covers the expanded preset
+// (plus any overrides), so it matches the equivalent explicit URL exactly.
+func SignedPresetURL(routePrefix, key, rawPath, preset string, presets Presets, overrides Transform) (string, error) {
+	norm, err := NormalizePath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := presets[preset]; !ok || !validPresetName(preset) {
+		return "", newInvalidParamError(fmt.Sprintf("unknown preset %q", preset))
+	}
+	rawQuery := "p=" + preset
+	if oq := overrides.Query(); oq != "" {
+		rawQuery += "&" + oq
+	}
+	expanded, _, err := ParseTransformWithPresets(rawQuery, presets, false)
+	if err != nil {
+		return "", err
+	}
+	prefix := strings.TrimRight(routePrefix, "/")
+	sig := Sign(key, norm, expanded)
+	return fmt.Sprintf("%s/%s?%s&s=%s", prefix, norm, rawQuery, sig), nil
 }
 
 func formatHundredths(v int) string {

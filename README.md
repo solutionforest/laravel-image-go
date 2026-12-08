@@ -20,6 +20,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **100% Zero-CGO by default (`CGO_ENABLED=0`)** — supports JPEG, PNG, lossy & lossless WebP (`gen2brain/webp`), GIF, and BMP with EXIF auto-orientation and goroutine-parallel color filters.
 - **Laravel PHP 13 fluent parity** — `FromUpload`, `FromStorage`, `FromPath`, `FromBytes`, `FromBase64`, `CoverAt` (anchors & focal points), `Contain` (hex or automatic `DominantBackground()`), `Store` / `StoreAs` / `StorePublicly`, `When` / `Unless`, and `Response()`.
 - **Full dynamic on-the-fly URL engine** — `GET /img/{path...}` mounted on Laravel Go's bare router (no session/CSRF overhead) with crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` WebP negotiation).
+- **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, `singleflight` deduplication, `GOMAXPROCS` concurrency limiting, and `image:clear`.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-rust`](https://github.com/solutionforest/laravel-image-rust), so Go and Rust services behind the same CDN generate and verify identical signed URLs.
 
@@ -199,7 +200,27 @@ flowchart LR
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates WebP -> fallback + `Vary: Accept` |
 | `q` | `1..100` | Lossy output quality |
+| `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
+| `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
 | `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
+
+### Expiring Links, Named Presets & `srcset`
+
+```go
+mgr := image.From(ctx)
+
+// Link that stops working after a unix timestamp; Cache-Control max-age is capped to it.
+expiring, _ := mgr.URLUntil("photos/hero.jpg", image.NewTransform().Width(800).Fit(image.FitCover), time.Now().Add(time.Hour).Unix())
+
+// Configure presets via IMAGE_PRESETS or cfg.Presets, then reference them with `p=thumb`.
+thumb, _ := mgr.PresetURL("photos/hero.jpg", "thumb", image.NewTransform()) // -> /img/photos/hero.jpg?p=thumb&s=...
+
+// Responsive helpers return signed srcset strings. Widths/DPRs default to 320/640/960/1280 and 1x/2x/3x.
+widths, _ := mgr.Srcset("photos/hero.jpg", image.NewTransform().Fit(image.FitCover), nil)
+dpis, _ := mgr.SrcsetDPR("photos/hero.jpg", image.NewTransform().Fit(image.FitCover), nil)
+```
+
+A preset expands before the cache key is hashed, so a preset URL and its explicit equivalent share one cache file, and `exp` is omitted from the cache key so different expiry links reuse the same derivative. In `IMAGE_PRESETS_ONLY=true` mode only `p`, `exp`, and `s` are accepted; raw `w`/`h`/`filter`/... params return `400`, which prevents cache-busting with arbitrary signed variants.
 
 ### Clearing Cached Derivatives
 
@@ -227,6 +248,8 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_MAX_AGE` | `31536000` | `Cache-Control` `max-age` seconds |
 | `IMAGE_PRIVATE` | `false` | Emit `Cache-Control: private` instead of `public, immutable` |
 | `IMAGE_ROUTE` | `/img` | Route prefix (set empty string `""` to disable automatic route) |
+| `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`). Names must match `[A-Za-z0-9_.-]+`; definitions may not contain `p`, `s`, or `exp` (set expiry per link instead) |
+| `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 
 ---
 
