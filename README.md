@@ -257,13 +257,33 @@ go test -run '^$' -bench . -benchmem ./...
 
 | Scenario | Latency | Throughput | Allocations |
 | --- | :---: | :---: | :---: |
-| Decode 6 MP JPEG only | 106.5 ms | 9.4 img/s | 33 MB/op |
-| Cover 400×400 → JPEG q82 | 167.2 ms | 6.0 img/s | 74 MB/op |
-| Cover 400×400 → WebP q82 | 169.2 ms | 5.9 img/s | 78 MB/op |
-| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 168.6 ms | 5.9 img/s | 84 MB/op |
-| Thumbnail 200×200 → WebP q80 | 165.8 ms | 6.0 img/s | 55 MB/op |
+| Decode 6 MP JPEG only | 108.4 ms | 9.2 img/s | 33 MB/op |
+| Cover 400×400 → JPEG q82 | 169.9 ms | 5.9 img/s | 74 MB/op |
+| Cover 400×400 → WebP q82 | 171.4 ms | 5.8 img/s | 78 MB/op |
+| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 177.1 ms | 5.6 img/s | 84 MB/op |
+| Thumbnail 200×200 → WebP q80 | 174.5 ms | 5.7 img/s | 55 MB/op |
 
-**Reading the numbers:** in the zero-CGO build the standard-library `image/jpeg` decoder dominates (≈64% of a cold request); the pure-Go Lanczos resize plus goroutine-parallel sharpen, contrast, and color filters add only a few milliseconds, and the `gen2brain/webp` encoder keeps WebP close to JPEG cost. After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`), so steady-state throughput becomes disk/network bound.
+### Same-language comparison
+
+The identical “decode → cover 400×400 → JPEG q82” pipeline using [`disintegration/imaging`](https://github.com/disintegration/imaging) (the most widely used pure-Go image library, Lanczos resampling):
+
+| Implementation | Decode only | Decode + cover 400×400 → JPEG q82 |
+| --- | :---: | :---: |
+| `disintegration/imaging` | 66.3 ms | **78.0 ms** |
+| **`solutionforest/laravel-image-go`** | 108.4 ms | 169.9 ms |
+
+`imaging` is ~1.6× faster on decode and ~2.2× faster end-to-end. The gap is structural: `imaging` decodes JPEG lazily to `YCbCr` and resamples/encodes straight from it, while this library eagerly normalises every source into an `NRGBA` buffer (needed for uniform EXIF orientation, all colour filters, and consistent multi-format encoding). Closing the gap is a tracked optimisation (keep the decoded source lazy until a filter requires normalisation); until then, throughput-sensitive deployments should use the optional `libvips` driver.
+
+### Cross-language comparison
+
+Same machine, same 3000×2000 JPEG, same “cover 400×400 → JPEG q82” workload, against the Rust sibling:
+
+| Implementation | Latency | Throughput | Relative |
+| --- | :---: | :---: | :---: |
+| Rust (`laravel-image-rust`) | **31.8 ms** | **31.4 img/s** | **1.0×** |
+| Go (`laravel-image-go`, this repo) | 169.9 ms | 5.9 img/s | 5.3× slower |
+
+**Reading the numbers:** in the zero-CGO build the standard-library `image/jpeg` decoder plus the eager `NRGBA` normalisation dominate (≈64% of a cold request); the pure-Go resampler and the `gen2brain/webp` encoder keep WebP close to JPEG cost. After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`), so steady-state throughput becomes disk/network bound.
 
 Compared with native-code pipelines (`imgproxy`/`imagor` built on `libvips`), the zero-CGO path trades raw decode speed for portable, dependency-free binaries. For CPU-bound image fleets, plug the optional `libvips` driver behind the same `Driver` interface to recover native throughput without changing any call sites. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 

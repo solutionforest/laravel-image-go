@@ -6,6 +6,7 @@ import (
 	"image/jpeg"
 	"testing"
 
+	"github.com/disintegration/imaging"
 	image "github.com/solutionforest/laravel-image-go"
 )
 
@@ -128,5 +129,42 @@ func BenchmarkThumbnailWebP(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchSink = len(out)
+	}
+}
+
+// BenchmarkImagingCoverJPEG is a same-language baseline: the popular pure-Go
+// github.com/disintegration/imaging does the identical decode -> cover 400x400
+// -> JPEG q82 work with its Lanczos resampler.
+func BenchmarkImagingCoverJPEG(b *testing.B) {
+	src := syntheticJPEG(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		decoded, err := imaging.Decode(bytes.NewReader(src))
+		if err != nil {
+			b.Fatal(err)
+		}
+		filled := imaging.Fill(decoded, 400, 400, imaging.Center, imaging.Lanczos)
+
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, filled, &jpeg.Options{Quality: 82}); err != nil {
+			b.Fatal(err)
+		}
+		benchSink = buf.Len()
+	}
+}
+
+// BenchmarkImagingDecode isolates the decode step of the imaging baseline.
+func BenchmarkImagingDecode(b *testing.B) {
+	src := syntheticJPEG(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		decoded, err := imaging.Decode(bytes.NewReader(src))
+		if err != nil {
+			b.Fatal(err)
+		}
+		bounds := decoded.Bounds()
+		benchSink = bounds.Dx() * bounds.Dy()
 	}
 }
