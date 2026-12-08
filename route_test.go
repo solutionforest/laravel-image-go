@@ -5,8 +5,12 @@ import (
 	"context"
 	"fmt"
 	stdimage "image"
+	"image/color"
+	"image/color/palette"
+	"image/gif"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,6 +21,8 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/storage"
+
+	"github.com/gen2brain/webp"
 
 	image "github.com/solutionforest/laravel-image-go"
 )
@@ -603,5 +609,319 @@ func TestMemoryCacheServesWarmDerivative(t *testing.T) {
 	etag := strings.TrimSuffix(strings.TrimPrefix(rec3.Header().Get("ETag"), `W/"`), `"`)
 	if _, getErr := storage.From(ctx).Get(ctx, ".image-cache/photos/warm.png/"+etag+".png"); getErr != nil {
 		t.Fatalf("ClearCache left a stale in-memory entry; derivative was not regenerated: %v", getErr)
+	}
+}
+
+func makeRouteAnimatedGIF(frames, width, height int) []byte {
+	g := &gif.GIF{Config: stdimage.Config{Width: width, Height: height}}
+	for i := range frames {
+		pm := stdimage.NewPaletted(stdimage.Rect(0, 0, width, height), palette.Plan9)
+		fill := color.NRGBA{R: uint8(i * 20), G: 90, B: 130, A: 255}
+		for y := range height {
+			for x := range width {
+				pm.Set(x, y, fill)
+			}
+		}
+		g.Image = append(g.Image, pm)
+		g.Delay = append(g.Delay, 10)
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, g); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func TestAnimatedGIFRoutePassthroughAndFrameCap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+		cfg.MaxFrames = 3
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	seed := makeRouteAnimatedGIF(10, 40, 20)
+	ctx := app.Context(context.Background())
+	if putErr := storage.From(ctx).Put(ctx, "anim/sticker.gif", seed); putErr != nil {
+		t.Fatalf("put animated gif: %v", putErr)
+	}
+	get := func(u string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+u, nil))
+		return rec
+	}
+
+	identity, err := image.URL(ctx, "anim/sticker.gif", image.NewTransform())
+	if err != nil {
+		t.Fatalf("identity url: %v", err)
+	}
+	rec := get(identity)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identity GET = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), seed) {
+		t.Fatal("identity request must pass the animated source through verbatim")
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/gif" {
+		t.Fatalf("Content-Type = %q, want image/gif", ct)
+	}
+
+	resize, err := image.URL(ctx, "anim/sticker.gif", image.NewTransform().Width(20).Format(image.GIF))
+	if err != nil {
+		t.Fatalf("resize url: %v", err)
+	}
+	if rec := get(resize); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("frame-cap GET = %d, want 422", rec.Code)
+	}
+}
+
+// injectWebPMetadata adds ICC, EXIF (GPS) and XMP chunks to the first VP8X-bearing WebP.
+func injectWebPMetadata(data, icc []byte) []byte {
+	var chunks [][2][]byte
+	pos := 12
+	for pos+8 <= len(data) {
+		fourcc := append([]byte(nil), data[pos:pos+4]...)
+		size := int(binaryLittleEndian(data[pos+4 : pos+8]))
+		start := pos + 8
+		chunks = append(chunks, [2][]byte{fourcc, data[start : start+size]})
+		pos = start + size + (size & 1)
+	}
+	push := func(out []byte, fourcc []byte, payload []byte) []byte {
+		out = append(out, fourcc...)
+		var s [4]byte
+		binaryPutUint32(s[:], uint32(len(payload)))
+		out = append(out, s[:]...)
+		out = append(out, payload...)
+		if len(payload)&1 == 1 {
+			out = append(out, 0)
+		}
+		return out
+	}
+	out := []byte("RIFF\x00\x00\x00\x00WEBP")
+	for _, chunk := range chunks {
+		if string(chunk[0]) == "VP8X" {
+			patched := append([]byte(nil), chunk[1]...)
+			patched[0] |= 0x02 | 0x08 | 0x04 | 0x20
+			out = push(out, chunk[0], patched)
+			out = push(out, []byte("ICCP"), icc)
+			out = push(out, []byte("EXIF"), []byte("Exif\x00\x00GPS"))
+			out = push(out, []byte("XMP "), []byte("<xmp/>gps"))
+		} else {
+			out = push(out, chunk[0], chunk[1])
+		}
+	}
+	binaryPutUint32(out[4:8], uint32(len(out)-8))
+	return out
+}
+
+func binaryLittleEndian(b []byte) uint32 {
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+
+func binaryPutUint32(dst []byte, v uint32) {
+	dst[0], dst[1], dst[2], dst[3] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
+}
+
+func TestAnimatedWebPRoutePassthroughFiltersAndFallsBack(t *testing.T) {
+	base, err := os.ReadFile("testdata/animated.webp")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	icc := []byte("SFICC-route-animated-webp")
+	webpBytes := injectWebPMetadata(base, icc)
+
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	ctx := app.Context(context.Background())
+	if putErr := storage.From(ctx).Put(ctx, "anim/sticker.webp", webpBytes); putErr != nil {
+		t.Fatalf("put animated webp: %v", putErr)
+	}
+	get := func(u string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+u, nil))
+		return rec
+	}
+	cached := func(etag, ext string) []byte {
+		key := strings.TrimSuffix(strings.TrimPrefix(etag, `W/"`), `"`)
+		data, getErr := storage.From(ctx).Get(ctx, ".image-cache/anim/sticker.webp/"+key+"."+ext)
+		if getErr != nil {
+			t.Fatalf("read %s cache: %v", ext, getErr)
+		}
+		return data
+	}
+	urlFor := func(tr image.Transform) string {
+		u, urlErr := image.URL(ctx, "anim/sticker.webp", tr)
+		if urlErr != nil {
+			t.Fatalf("url: %v", urlErr)
+		}
+		return u
+	}
+
+	// Identity pass-through keeps frames, drops EXIF/XMP, keeps ICC by default.
+	rec := get(urlFor(image.NewTransform()))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("identity = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	data := cached(rec.Header().Get("ETag"), "webp")
+	if bytes.Contains(data, []byte("EXIF")) || bytes.Contains(data, []byte("XMP ")) || bytes.Contains(data, []byte("GPS")) {
+		t.Fatal("pass-through should strip EXIF/XMP/GPS")
+	}
+	if !bytes.Contains(data, []byte("ICCP")) || !bytes.Contains(data, []byte("ANIM")) {
+		t.Fatal("passthrough should keep ICC and animation")
+	}
+
+	// icc=strip removes ICCP from the pass-through.
+	rec = get(urlFor(image.NewTransform().StripICC(true)))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("strip = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	data = cached(rec.Header().Get("ETag"), "webp")
+	if bytes.Contains(data, []byte("ICCP")) || bytes.Contains(data, []byte("EXIF")) {
+		t.Fatal("icc=strip should remove ICCP and still strip EXIF")
+	}
+
+	// Defaulted output for an animated WebP keeps animated WebP (preserving alpha).
+	rec = get(urlFor(image.NewTransform().Width(16)))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("resize = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	resized, webpErr := webp.DecodeAll(bytes.NewReader(cached(rec.Header().Get("ETag"), "webp")))
+	if webpErr != nil {
+		t.Fatalf("decode resized webp: %v", webpErr)
+	}
+	if len(resized.Image) != 4 || resized.Image[0].Bounds().Dx() != 16 {
+		t.Fatalf("resized webp frames=%d width=%d, want 4x16", len(resized.Image), resized.Image[0].Bounds().Dx())
+	}
+
+	// anim=first flattens to a single frame.
+	rec = get(urlFor(image.NewTransform().Width(16).Format(image.GIF).FirstFrame()))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+		t.Fatalf("anim=first = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	flat, gifErr := gif.DecodeAll(bytes.NewReader(cached(rec.Header().Get("ETag"), "gif")))
+	if gifErr != nil {
+		t.Fatalf("decode flat gif: %v", gifErr)
+	}
+	if len(flat.Image) != 1 {
+		t.Fatalf("anim=first frames=%d, want 1", len(flat.Image))
+	}
+}
+
+func makeTransparentAnimatedWebP(frames, width, height int) []byte {
+	anim := &webp.WEBP{LoopCount: 0, Delay: make([]int, frames)}
+	for i := range frames {
+		img := stdimage.NewNRGBA(stdimage.Rect(0, 0, width, height))
+		fill := color.NRGBA{R: uint8(60 + i*30), G: 120, B: 200, A: 255}
+		for y := height / 4; y < 3*height/4; y++ {
+			for x := width / 4; x < 3*width/4; x++ {
+				img.SetNRGBA(x, y, fill)
+			}
+		}
+		anim.Image = append(anim.Image, img)
+		anim.Delay[i] = 100
+	}
+	var buf bytes.Buffer
+	if err := webp.EncodeAll(&buf, anim, webp.Options{Quality: 90, Lossless: true}); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func TestTransparentAnimatedWebPResizeKeepsAlpha(t *testing.T) {
+	seed := makeTransparentAnimatedWebP(4, 32, 24)
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	ctx := app.Context(context.Background())
+	if putErr := storage.From(ctx).Put(ctx, "anim/transparent.webp", seed); putErr != nil {
+		t.Fatalf("put transparent webp: %v", putErr)
+	}
+	get := func(tr image.Transform) *httptest.ResponseRecorder {
+		u, urlErr := image.URL(ctx, "anim/transparent.webp", tr)
+		if urlErr != nil {
+			t.Fatalf("url: %v", urlErr)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+u, nil))
+		return rec
+	}
+	cached := func(rec *httptest.ResponseRecorder, ext string) []byte {
+		etag := rec.Header().Get("ETag")
+		key := strings.TrimSuffix(strings.TrimPrefix(etag, `W/"`), `"`)
+		data, getErr := storage.From(ctx).Get(ctx, ".image-cache/anim/transparent.webp/"+key+"."+ext)
+		if getErr != nil {
+			t.Fatalf("read %s cache: %v", ext, getErr)
+		}
+		return data
+	}
+
+	// No fm -> animated WebP output (not an opaque GIF).
+	rec := get(image.NewTransform().Width(16))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("resize = %d %q, want image/webp", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	anim, err := webp.DecodeAll(bytes.NewReader(cached(rec, "webp")))
+	if err != nil {
+		t.Fatalf("decode resized webp: %v", err)
+	}
+	if len(anim.Image) != 4 {
+		t.Fatalf("webp frames = %d, want 4", len(anim.Image))
+	}
+	if _, _, _, a := anim.Image[0].At(0, 0).RGBA(); a != 0 {
+		t.Fatalf("corner alpha = %d, want 0 (transparent)", a)
+	}
+
+	// Explicit fm=gif still keeps a transparent palette entry.
+	rec = get(image.NewTransform().Width(16).Format(image.GIF))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+		t.Fatalf("fm=gif = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	g, gifErr := gif.DecodeAll(bytes.NewReader(cached(rec, "gif")))
+	if gifErr != nil {
+		t.Fatalf("decode resized gif: %v", gifErr)
+	}
+	if _, _, _, a := g.Image[0].At(0, 0).RGBA(); a != 0 {
+		t.Fatalf("gif corner alpha = %d, want 0", a)
 	}
 }

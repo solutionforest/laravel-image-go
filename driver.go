@@ -24,10 +24,11 @@ import (
 // requests do not re-grow a multi-hundred-KB buffer from scratch every time.
 var encodeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
-// DecodedImage holds the decoded NRGBA raster buffer and detected format.
+// DecodedImage holds the decoded NRGBA raster buffer, detected format, and embedded ICC profile.
 type DecodedImage struct {
-	NRGBA  *stdimage.NRGBA
-	Format Format
+	NRGBA      *stdimage.NRGBA
+	Format     Format
+	ICCProfile []byte
 }
 
 // Transformation is a custom pixel transformation hook (Laravel PHP Transformation parity).
@@ -90,7 +91,7 @@ func (d PureGoDriver) Decode(data []byte, maxPixels uint64) (*DecodedImage, erro
 		}
 	}
 
-	return &DecodedImage{NRGBA: nrgba, Format: format}, nil
+	return &DecodedImage{NRGBA: nrgba, Format: format, ICCProfile: readICCProfile(data, format)}, nil
 }
 
 // Encode encodes img to format using quality (1..100).
@@ -414,6 +415,14 @@ func newTooLargeError(w, h int, maxPixels uint64) error {
 	return &wrappedStatusError{
 		base:   ErrTooLarge,
 		detail: fmt.Sprintf("image: dimensions %dx%d exceed limit of %d pixels", w, h, maxPixels),
+		status: http.StatusUnprocessableEntity,
+	}
+}
+
+func newTooManyFramesError(frames, maxFrames int) error {
+	return &wrappedStatusError{
+		base:   ErrTooLarge,
+		detail: fmt.Sprintf("image: animated image has %d frames, exceeding IMAGE_MAX_FRAMES (%d)", frames, maxFrames),
 		status: http.StatusUnprocessableEntity,
 	}
 }
