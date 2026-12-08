@@ -300,15 +300,19 @@ img.Transform(image.TransformationFunc(func(n *stdimage.NRGBA) error {
 go test -run '^$' -bench . -benchmem ./...
 ```
 
-**Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, Go 1.27.4, `CGO_ENABLED=0`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo.
+**Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, Go 1.27.4, `CGO_ENABLED=0`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo. Re-run on this rig after AHL-700–703; the machine is shared, so expect ±10% run-to-run.
 
-| Scenario | Before | After | Speed-up |
+| Scenario | Before (`0187329`) | After (`a7eb886`) | Speed-up |
 | --- | :---: | :---: | :---: |
-| Decode 6 MP JPEG only | 108.4 ms | **68.2 ms** | 1.6× |
-| Cover 400×400 → JPEG q82 | 169.9 ms | **72.9 ms** | 2.3× |
-| Cover 400×400 → WebP q82 | 171.4 ms | **76.1 ms** | 2.3× |
-| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 177.1 ms | **78.6 ms** | 2.3× |
-| Thumbnail 200×200 → WebP q80 | 174.5 ms | **72.2 ms** | 2.4× |
+| Decode 6 MP JPEG only | 108.4 ms | **68.8 ms** | 1.6× |
+| Cover 400×400 → JPEG q82 | 169.9 ms | **73.2 ms** | 2.3× |
+| Cover 400×400 → WebP q82 | 171.4 ms | **74.5 ms** | 2.3× |
+| Cover 400×400 → AVIF q82 | — | **133 ms**¹ | — |
+| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 177.1 ms | **76.2 ms** | 2.3× |
+| Thumbnail 200×200 → WebP q80 | 174.5 ms | **70.8 ms** | 2.5× |
+| Cover 400×400 → JPEG q82, Display-P3 source (ICC kept) | — | **72.4 ms** | — |
+
+¹ Go AVIF encoding is ~2× the JPEG path. `gen2brain/avif` runs its encoder through `wazero`, and `CGO_ENABLED=0` means the interpreted WASM fallback: no C dependency, but noticeably slower than native `ravif` in Rust. The first call also pays a one-off ~0.6 s WASM-compile cost. Since `fm=auto` now prefers AVIF (matching Rust), this is the cost of the default negotiated format on Go — keep `fm=webp`/`fm=jpg` for latency-critical paths until a native or faster AVIF encoder lands.
 
 What changed to close the gap:
 
@@ -319,6 +323,19 @@ What changed to close the gap:
 - The source is fetched **before** taking a CPU slot, so slow storage no longer blocks processing.
 - The singleflight job runs on `context.WithoutCancel` + timeout, so a disconnecting first client no longer fails every waiter.
 
+### Cache-hit and AHL-702 code paths
+
+[`benchmark_route_test.go`](benchmark_route_test.go) drives the real `/img` handler (HMAC verify → cache lookup → response) rather than the fluent API, so it measures the warm paths users actually hit:
+
+| Path | Latency |
+| --- | :---: |
+| Cache hit, cache disk only (`IMAGE_MEMORY_CACHE_BYTES=0`) | 130 µs |
+| Cache hit, in-memory LRU (`IMAGE_MEMORY_CACHE_BYTES` set) | **19 µs** |
+| Animated GIF pass-through (identity transform) | 22 µs |
+| Animated source → first frame → GIF 200×200 | 18 µs |
+
+The in-memory LRU removes the source metadata stat and cache-disk read, making a warm request ~6.7× cheaper; on S3 the saving is larger still. The animated pass-through and first-frame paths are route/metadata-bound (tens of µs), and the ICC row above matches the non-ICC path, so AHL-702 added no measurable cold-path cost.
+
 ### Same-language comparison
 
 The identical “decode → cover 400×400 → JPEG q82” pipeline using [`disintegration/imaging`](https://github.com/disintegration/imaging) (the most widely used pure-Go image library, Lanczos resampling):
@@ -326,7 +343,7 @@ The identical “decode → cover 400×400 → JPEG q82” pipeline using [`disi
 | Implementation | Decode only | Decode + cover 400×400 → JPEG q82 |
 | --- | :---: | :---: |
 | `disintegration/imaging` | 65.0 ms | 72.8 ms |
-| **`solutionforest/laravel-image-go`** | 68.2 ms | **72.9 ms** |
+| **`solutionforest/laravel-image-go`** | 68.8 ms | **73.2 ms** |
 
 Decode is now within ~5% of `imaging`, and the full cold path is **on par** with it. The wide-kernel resample that previously ran over all 6 MP is gone (integer box-reduce first); the remaining decode cost is the portable `image/jpeg` entropy decode, which is the floor for a pure-Go build.
 
@@ -337,9 +354,9 @@ Same machine, same 3000×2000 JPEG, same “cover 400×400 → JPEG q82” workl
 | Implementation | Latency | Relative |
 | --- | :---: | :---: |
 | Rust (`laravel-image-rust`, shrink-on-load) | **25.7 ms** | **1.0×** |
-| Go (`laravel-image-go`, this repo) | 72.9 ms | 2.8× slower |
+| Go (`laravel-image-go`, this repo) | 73.2 ms | 2.8× slower |
 
-**Reading the numbers:** the Go cold path is now decode-bound — the stdlib `image/jpeg` entropy decode of 6 MP is most of the 68 ms, and the resample/encode additions are single digits. After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`); set `IMAGE_MEMORY_CACHE_BYTES` to also serve warm derivatives from an in-memory LRU and skip storage round-trips entirely.
+**Reading the numbers:** the Go cold path is now decode-bound — the stdlib `image/jpeg` entropy decode of 6 MP is most of the ~69 ms, and the resample/encode additions are single digits. The AHL-700 target of **Go cold cover ≤ 80 ms is met** (73.2 ms, on par with `imaging`). After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`); set `IMAGE_MEMORY_CACHE_BYTES` to also serve warm derivatives from an in-memory LRU and skip storage round-trips entirely.
 
 For native-code pipelines (`imgproxy`/`imagor` built on `libvips`), the zero-CGO path still trades some decode speed for portable, dependency-free binaries. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 
