@@ -96,13 +96,8 @@ func (c Config) Validate() error {
 			return errors.New("image: IMAGE_CACHE_PATH must not contain empty, '.', or '..' segments")
 		}
 	}
-	for name, query := range c.Presets {
-		if strings.TrimSpace(name) == "" {
-			return errors.New("image: IMAGE_PRESETS names must not be empty")
-		}
-		if _, _, err := ParseTransformWithPresets(query, nil, false); err != nil {
-			return fmt.Errorf("image: IMAGE_PRESETS[%s]: %w", name, err)
-		}
+	if err := ValidatePresets(c.Presets); err != nil {
+		return fmt.Errorf("image: IMAGE_PRESETS: %w", err)
 	}
 	return nil
 }

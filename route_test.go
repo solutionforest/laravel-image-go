@@ -385,3 +385,31 @@ func TestExpiryPresetsCacheEquivalenceAndPresetsOnly(t *testing.T) {
 		t.Fatalf("presets-only no-preset = %d, want 400", rec.Code)
 	}
 }
+
+func TestValidatePresetsRejectsUnsafeDefinitions(t *testing.T) {
+	t.Parallel()
+	cases := map[string]image.Presets{
+		"exp in preset":     {"thumb": "w=100&exp=4102444800"},
+		"signature":         {"thumb": "w=100&s=abc"},
+		"nested":            {"a": "p=b", "b": "w=1"},
+		"unsafe name":       {"th umb": "w=100"},
+		"name with amp":     {"a&w=9": "w=100"},
+		"duplicate param":   {"thumb": "w=100&w=200"},
+		"unknown parameter": {"thumb": "zoom=2"},
+	}
+	for name, presets := range cases {
+		cfg := image.DefaultConfig()
+		cfg.Presets = presets
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: Validate() = nil, want error", name)
+		}
+	}
+	cfg := image.DefaultConfig()
+	cfg.Presets = image.Presets{"thumb_v2.sm-1": "w=100&h=100&fit=cover"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid preset rejected: %v", err)
+	}
+	if _, err := image.ParsePresets("bad name=w=1"); err == nil {
+		t.Fatal("ParsePresets accepted an unsafe name")
+	}
+}

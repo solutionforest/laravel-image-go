@@ -437,6 +437,9 @@ func parsePresetDefinition(query string) (map[string]string, error) {
 		if key == "s" {
 			return nil, newInvalidParamError("a preset may not contain a signature")
 		}
+		if key == "exp" {
+			return nil, newInvalidParamError("a preset may not contain exp; set expiry per link with SignedURLUntil")
+		}
 		if !knownParam(key) {
 			return nil, newInvalidParamError(fmt.Sprintf("unknown preset parameter %q", key))
 		}
@@ -592,6 +595,35 @@ func applyParam(t *Transform, key, val string) error {
 	return nil
 }
 
+// validPresetName reports whether name is non-empty and only uses URL-safe [A-Za-z0-9_.-]
+// characters, so `p=<name>` never needs escaping and Rust/Go build identical URLs.
+func validPresetName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidatePresets checks every preset name and definition: names must match [A-Za-z0-9_.-]+
+// and definitions may only contain known visual parameters (no p, s, exp, or duplicates).
+func ValidatePresets(presets Presets) error {
+	for name := range presets {
+		if !validPresetName(name) {
+			return newInvalidParamError(fmt.Sprintf("preset name %q must match [A-Za-z0-9_.-]+", name))
+		}
+		if _, _, err := ParseTransformWithPresets("p="+name, presets, false); err != nil {
+			return fmt.Errorf("preset %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // ParsePresets parses a semicolon-separated `name=query` preset list (IMAGE_PRESETS).
 func ParsePresets(raw string) (Presets, error) {
 	presets := Presets{}
@@ -605,8 +637,8 @@ func ParsePresets(raw string) (Presets, error) {
 			return nil, newInvalidParamError("IMAGE_PRESETS entries must be name=query pairs")
 		}
 		name = strings.TrimSpace(name)
-		if name == "" {
-			return nil, newInvalidParamError("IMAGE_PRESETS entry has an empty name")
+		if !validPresetName(name) {
+			return nil, newInvalidParamError(fmt.Sprintf("IMAGE_PRESETS name %q must match [A-Za-z0-9_.-]+", name))
 		}
 		if _, dup := presets[name]; dup {
 			return nil, newInvalidParamError(fmt.Sprintf("duplicate preset %q", name))
@@ -841,10 +873,10 @@ func SignedPresetURL(routePrefix, key, rawPath, preset string, presets Presets, 
 	if err != nil {
 		return "", err
 	}
-	if _, ok := presets[preset]; !ok {
+	if _, ok := presets[preset]; !ok || !validPresetName(preset) {
 		return "", newInvalidParamError(fmt.Sprintf("unknown preset %q", preset))
 	}
-	rawQuery := "p=" + url.QueryEscape(preset)
+	rawQuery := "p=" + preset
 	if oq := overrides.Query(); oq != "" {
 		rawQuery += "&" + oq
 	}
