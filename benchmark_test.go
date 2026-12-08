@@ -23,8 +23,8 @@ func syntheticJPEG(b *testing.B) []byte {
 
 	canvas := stdimage.NewNRGBA(stdimage.Rect(0, 0, benchSourceW, benchSourceH))
 	state := uint32(0x12345678)
-	for y := 0; y < benchSourceH; y++ {
-		for x := 0; x < benchSourceW; x++ {
+	for y := range benchSourceH {
+		for x := range benchSourceW {
 			state = state*1664525 + 1013904223
 			noise := uint8(state>>24) & 0x1f
 			i := canvas.PixOffset(x, y)
@@ -46,7 +46,7 @@ func BenchmarkDecode(b *testing.B) {
 	src := syntheticJPEG(b)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		img, err := image.FromBytes(src)
 		if err != nil {
 			b.Fatal(err)
@@ -60,7 +60,7 @@ func BenchmarkCoverJPEG(b *testing.B) {
 	src := syntheticJPEG(b)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		img, err := image.FromBytes(src)
 		if err != nil {
 			b.Fatal(err)
@@ -77,7 +77,7 @@ func BenchmarkCoverWebP(b *testing.B) {
 	src := syntheticJPEG(b)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		img, err := image.FromBytes(src)
 		if err != nil {
 			b.Fatal(err)
@@ -94,7 +94,7 @@ func BenchmarkFullPipelineWebP(b *testing.B) {
 	src := syntheticJPEG(b)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		img, err := image.FromBytes(src)
 		if err != nil {
 			b.Fatal(err)
@@ -118,7 +118,7 @@ func BenchmarkThumbnailWebP(b *testing.B) {
 	src := syntheticJPEG(b)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		img, err := image.FromBytes(src)
 		if err != nil {
 			b.Fatal(err)
