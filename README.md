@@ -312,7 +312,7 @@ go test -run '^$' -bench . -benchmem ./...
 | Thumbnail 200×200 → WebP q80 | 174.5 ms | **70.8 ms** | 2.5× |
 | Cover 400×400 → JPEG q82, Display-P3 source (ICC kept) | — | **72.4 ms** | — |
 
-¹ Go AVIF encoding is ~2× the JPEG path. `gen2brain/avif` runs its encoder through `wazero`, and `CGO_ENABLED=0` means the interpreted WASM fallback: no C dependency, but noticeably slower than native `ravif` in Rust. The first call also pays a one-off ~0.6 s WASM-compile cost. Since `fm=auto` now prefers AVIF (matching Rust), this is the cost of the default negotiated format on Go — keep `fm=webp`/`fm=jpg` for latency-critical paths until a native or faster AVIF encoder lands.
+¹ Go AVIF encoding is ~2× the JPEG path. `gen2brain/avif` runs libavif compiled to WebAssembly under `wazero` so the build stays `CGO_ENABLED=0`: no C dependency, but noticeably slower than native `ravif` in Rust. The first call also pays a one-off ~0.6 s WASM-compile cost. Since `fm=auto` now prefers AVIF (matching Rust), this is the cost of the default negotiated format on Go — keep `fm=webp`/`fm=jpg` for latency-critical paths until a native or faster AVIF encoder lands.
 
 What changed to close the gap:
 
@@ -325,16 +325,22 @@ What changed to close the gap:
 
 ### Cache-hit and AHL-702 code paths
 
-[`benchmark_route_test.go`](benchmark_route_test.go) drives the real `/img` handler (HMAC verify → cache lookup → response) rather than the fluent API, so it measures the warm paths users actually hit:
+[`benchmark_route_test.go`](benchmark_route_test.go) drives the real `/img` handler (HMAC verify → cache lookup → response) rather than the fluent API:
 
-| Path | Latency |
-| --- | :---: |
-| Cache hit, cache disk only (`IMAGE_MEMORY_CACHE_BYTES=0`) | 130 µs |
-| Cache hit, in-memory LRU (`IMAGE_MEMORY_CACHE_BYTES` set) | **19 µs** |
-| Animated GIF pass-through (identity transform) | 22 µs |
-| Animated source → first frame → GIF 200×200 | 18 µs |
+```sh
+go test -run '^$' -bench 'Route|Animated' ./...
+```
 
-The in-memory LRU removes the source metadata stat and cache-disk read, making a warm request ~6.7× cheaper; on S3 the saving is larger still. The animated pass-through and first-frame paths are route/metadata-bound (tens of µs), and the ICC row above matches the non-ICC path, so AHL-702 added no measurable cold-path cost.
+| Path | M3 Max | Linux, AMD EPYC (4 vCPU)¹ |
+| --- | :---: | :---: |
+| Cache hit, cache disk only (`IMAGE_MEMORY_CACHE_BYTES=0`) | 130 µs | 378 µs |
+| Cache hit, in-memory LRU (`IMAGE_MEMORY_CACHE_BYTES` set) | **19 µs** | **74 µs** |
+| Animated GIF pass-through, cold (identity transform) | — | 1.0 ms |
+| Animated GIF → first frame → cover 200×200 → GIF, cold | — | 17.7 ms |
+
+¹ The animated rows are cache misses: the memory LRU is off and the cache disk is cleared before every request. They were measured on a different machine than the M3 Max tables, so the cache-hit rows are repeated there for scale. The fixture is a 10-frame 800×600 GIF.
+
+The in-memory LRU removes the source metadata stat and cache-disk read, making a warm request ~5–7× cheaper; on S3 the saving is larger still. Pass-through serves the container without decoding it, so it costs about one cache-disk write more than a disk cache hit. The first-frame path decodes one 800×600 frame and re-encodes a GIF; that is new work, not a slowdown of an existing path. The ICC row above matches the non-ICC path, so AHL-702 added no measurable cost to the regular cold path.
 
 ### Same-language comparison
 

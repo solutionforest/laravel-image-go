@@ -91,28 +91,42 @@ func BenchmarkRouteCacheHitMemory(b *testing.B) {
 	}
 }
 
+// dropCache removes every cached derivative so the next request is a cold cache miss.
+// It runs outside the timer.
+func dropCache(b *testing.B, ctx context.Context) {
+	b.Helper()
+	b.StopTimer()
+	if err := storage.From(ctx).DeleteDirectory(ctx, ".image-cache"); err != nil {
+		b.Fatalf("drop cache: %v", err)
+	}
+	b.StartTimer()
+}
+
 // BenchmarkAnimatedGIFPassthrough is the AHL-702 default for an identity transform on an
-// animated source: the container is served as-is (metadata filtered), never decoded.
+// animated source: the container is served as-is (metadata filtered), never decoded. The
+// memory LRU is off and the cache disk is cleared before every request, so each iteration
+// takes the cold pass-through path instead of a cache hit.
 func BenchmarkAnimatedGIFPassthrough(b *testing.B) {
-	app, ctx, u := benchRouteApp(b, 4<<20, "anim/sticker.gif", makeRouteAnimatedGIF(10, 800, 600),
+	app, ctx, u := benchRouteApp(b, 0, "anim/sticker.gif", makeRouteAnimatedGIF(10, 800, 600),
 		image.NewTransform())
-	benchSink = serve(b, app, ctx, u)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
+		dropCache(b, ctx)
 		benchSink = serve(b, app, ctx, u)
 	}
 }
 
 // BenchmarkAnimatedGIFFirstFrameResize is the anim=first path: detect the container, decode
-// the first frame only, cover 200x200, and re-encode as a static GIF.
+// the first frame only, cover 200x200, and re-encode as a static GIF. Like the pass-through
+// benchmark, every iteration is a cold cache miss.
 func BenchmarkAnimatedGIFFirstFrameResize(b *testing.B) {
-	app, ctx, u := benchRouteApp(b, 4<<20, "anim/sticker.gif", makeRouteAnimatedGIF(10, 800, 600),
+	app, ctx, u := benchRouteApp(b, 0, "anim/sticker.gif", makeRouteAnimatedGIF(10, 800, 600),
 		image.NewTransform().Width(200).Height(200).Fit(image.FitCover).FirstFrame().Format(image.GIF).Quality(82))
-	benchSink = serve(b, app, ctx, u)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
+		dropCache(b, ctx)
 		benchSink = serve(b, app, ctx, u)
 	}
 }
