@@ -860,8 +860,68 @@ func scaledSize(srcW, srcH, maxW, maxH int, allowUpscale bool) (dstW, dstH int) 
 }
 
 func resizeNRGBA(src *stdimage.NRGBA, dstW, dstH int) *stdimage.NRGBA {
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	if dstW <= 0 || dstH <= 0 {
+		return stdimage.NewNRGBA(stdimage.Rect(0, 0, max(1, dstW), max(1, dstH)))
+	}
+	// Shrink-on-load: for large integer downscales, box-reduce by the largest integer factor
+	// first (parallel area average), then let Catmull-Rom finish the remainder. This mirrors
+	// libvips `shrink` + `reduce` and avoids resampling every source pixel with a wide kernel.
+	if sw >= dstW*2 && sh >= dstH*2 {
+		factor := min(sw/dstW, sh/dstH)
+		if factor >= 2 {
+			reduced := boxReduceNRGBA(src, factor)
+			reducedW, reducedH := reduced.Bounds().Dx(), reduced.Bounds().Dy()
+			if reducedW == dstW && reducedH == dstH {
+				return reduced
+			}
+			dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dstW, dstH))
+			draw.CatmullRom.Scale(dst, dst.Bounds(), reduced, reduced.Bounds(), draw.Over, nil)
+			return dst
+		}
+	}
 	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dstW, dstH))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	return dst
+}
+
+// boxReduceNRGBA area-averages src by an integer factor `f`, truncating any remainder. Colour
+// channels are alpha-weighted (premultiplied) so fully transparent pixels, whose RGB is
+// arbitrary, do not bleed into visible edges.
+func boxReduceNRGBA(src *stdimage.NRGBA, f int) *stdimage.NRGBA {
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	dw, dh := sw/f, sh/f
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dw, dh))
+	area := uint64(f * f)
+	parallelRows(dh, func(y0, y1 int) {
+		for dy := y0; dy < y1; dy++ {
+			baseY := dy * f
+			for dx := range dw {
+				baseX := dx * f
+				var rs, gs, bs, as uint64
+				for yy := range f {
+					row := (baseY+yy)*src.Stride + baseX*4
+					for xx := range f {
+						o := row + xx*4
+						a := uint64(src.Pix[o+3])
+						rs += uint64(src.Pix[o]) * a
+						gs += uint64(src.Pix[o+1]) * a
+						bs += uint64(src.Pix[o+2]) * a
+						as += a
+					}
+				}
+				do := dy*dst.Stride + dx*4
+				if as == 0 {
+					dst.Pix[do], dst.Pix[do+1], dst.Pix[do+2], dst.Pix[do+3] = 0, 0, 0, 0
+					continue
+				}
+				dst.Pix[do] = uint8((rs + as/2) / as)
+				dst.Pix[do+1] = uint8((gs + as/2) / as)
+				dst.Pix[do+2] = uint8((bs + as/2) / as)
+				dst.Pix[do+3] = uint8((as + area/2) / area)
+			}
+		}
+	})
 	return dst
 }
 

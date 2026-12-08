@@ -56,6 +56,10 @@ type Config struct {
 	Presets Presets
 	// PresetsOnly rejects any non-preset visual parameter (IMAGE_PRESETS_ONLY, default false).
 	PresetsOnly bool
+	// MemCacheBytes bounds an optional in-memory derivative LRU in bytes
+	// (IMAGE_MEMORY_CACHE_BYTES, default 0 = disabled). When enabled, a short-TTL source
+	// metadata cache is enabled too, so warm requests skip storage entirely.
+	MemCacheBytes int64
 	// Driver overrides the default PureGoDriver (optional).
 	Driver Driver
 }
@@ -99,6 +103,9 @@ func (c Config) Validate() error {
 	if err := ValidatePresets(c.Presets); err != nil {
 		return fmt.Errorf("image: IMAGE_PRESETS: %w", err)
 	}
+	if c.MemCacheBytes < 0 {
+		return errors.New("image: IMAGE_MEMORY_CACHE_BYTES must be zero or positive")
+	}
 	return nil
 }
 
@@ -110,6 +117,9 @@ type Manager struct {
 	flights   singleflight.Group
 	semOnce   sync.Once
 	sem       chan struct{}
+	memOnce   sync.Once
+	mem       *lruCache
+	meta      *metaCache
 }
 
 // New constructs a new Laravel Go image Package ready for laravel.Options{Packages: ...}.
@@ -166,6 +176,7 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 		}
 		cfg.Presets = presets
 	}
+	cfg.MemCacheBytes = int64(env.Int("IMAGE_MEMORY_CACHE_BYTES", 0))
 
 	for _, fn := range m.configure {
 		if fn != nil {
@@ -346,7 +357,15 @@ func (m *Manager) ClearCache(ctx context.Context, sourcePath string) error {
 		dir = root + "/" + norm
 	}
 	disk := m.resolveDisk(ctx, m.cfg.CacheDisk)
-	return disk.DeleteDirectory(ctx, dir)
+	if err := disk.DeleteDirectory(ctx, dir); err != nil {
+		return err
+	}
+	// Drop warm in-memory derivatives too, so a cleared cache is really regenerated.
+	if mem, meta := m.memCache(); mem != nil {
+		mem.clear()
+		meta.clear()
+	}
+	return nil
 }
 
 // Show is the Laravel Go handler serving signed dynamic transforms at GET /img/{path...}.
@@ -388,16 +407,29 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	}
 
 	sourceDisk := m.resolveDisk(r, m.cfg.SourceDisk)
-	size, sizeErr := sourceDisk.Size(r, sourcePath)
-	if sizeErr != nil {
-		return web.Fail(mapStorageErr(sizeErr))
+	mem, meta := m.memCache()
+	var size, modUnix int64
+	haveMeta := false
+	if meta != nil {
+		if cachedSize, cachedMod, ok := meta.get(sourcePath); ok {
+			size, modUnix, haveMeta = cachedSize, cachedMod, true
+		}
+	}
+	if !haveMeta {
+		var sizeErr error
+		size, sizeErr = sourceDisk.Size(r, sourcePath)
+		if sizeErr != nil {
+			return web.Fail(mapStorageErr(sizeErr))
+		}
+		if modTime, modErr := sourceDisk.LastModified(r, sourcePath); modErr == nil {
+			modUnix = modTime.Unix()
+		}
+		if meta != nil {
+			meta.put(sourcePath, size, modUnix)
+		}
 	}
 	if size > maxSourceBytes {
 		return web.Fail(ErrTooLarge)
-	}
-	var modUnix int64
-	if modTime, modErr := sourceDisk.LastModified(r, sourcePath); modErr == nil {
-		modUnix = modTime.Unix()
 	}
 
 	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, outQuality)
@@ -418,31 +450,51 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	cacheRoot := strings.Trim(m.cfg.CachePath, "/")
 	cacheFile := fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, keyHash, outFormat.Extension())
 
+	// In-memory derivative cache (optional): a warm entry skips all storage round-trips.
+	if mem != nil {
+		if cached, ok := mem.get(cacheFile); ok {
+			return m.buildResponse(cached, outFormat, etag, varyAccept, maxAge)
+		}
+	}
+
 	// Fast path: cache hit
 	if cached, cacheErr := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); cacheErr == nil {
+		if mem != nil {
+			mem.put(cacheFile, cached)
+		}
 		return m.buildResponse(cached, outFormat, etag, varyAccept, maxAge)
 	}
 
-	// Singleflight deduplication per derivative key
+	// Singleflight deduplication per derivative key. The shared work must not inherit the
+	// leader's request context: if the first client disconnects, every waiter would otherwise
+	// fail. WithoutCancel keeps it alive (bounded by our own timeout) so waiters still get a
+	// result.
+	workCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
 	val, flightErr, _ := m.flights.Do(cacheFile, func() (any, error) {
 		// Re-check cache after winning singleflight
-		if cached, cacheErr := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); cacheErr == nil {
+		if cached, cacheErr := cacheDisk.GetWithLimit(workCtx, cacheFile, maxSourceBytes); cacheErr == nil {
+			if mem != nil {
+				mem.put(cacheFile, cached)
+			}
 			return cached, nil
 		}
 
-		// Bound CPU concurrency to GOMAXPROCS
+		// Fetch the source first: I/O should not hold a CPU slot.
+		raw, getErr := sourceDisk.GetWithLimit(workCtx, sourcePath, maxSourceBytes)
+		if getErr != nil {
+			return nil, mapStorageErr(getErr)
+		}
+
+		// Bound CPU concurrency to GOMAXPROCS only around decode/transform/encode.
 		sem := m.semaphore()
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
-		case <-r.Context().Done():
-			return nil, r.Context().Err()
+		case <-workCtx.Done():
+			return nil, workCtx.Err()
 		}
 
-		raw, getErr := sourceDisk.GetWithLimit(r, sourcePath, maxSourceBytes)
-		if getErr != nil {
-			return nil, mapStorageErr(getErr)
-		}
 		img, decErr := m.Decode(raw)
 		if decErr != nil {
 			return nil, decErr
@@ -455,8 +507,11 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		if encErr != nil {
 			return nil, encErr
 		}
+		if mem != nil {
+			mem.put(cacheFile, encoded)
+		}
 		// Best-effort cache write; serving the transformed image must still succeed if caching fails.
-		if putErr := cacheDisk.Put(r, cacheFile, encoded); putErr != nil {
+		if putErr := cacheDisk.Put(workCtx, cacheFile, encoded); putErr != nil {
 			return encoded, nil
 		}
 		return encoded, nil
@@ -501,6 +556,18 @@ func (m *Manager) semaphore() chan struct{} {
 		m.sem = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
 	})
 	return m.sem
+}
+
+// memCache lazily constructs the optional derivative LRU and metadata cache when
+// IMAGE_MEMORY_CACHE_BYTES is set. Both are nil when the feature is disabled.
+func (m *Manager) memCache() (*lruCache, *metaCache) {
+	m.memOnce.Do(func() {
+		if m.cfg.MemCacheBytes > 0 {
+			m.mem = newLRU(m.cfg.MemCacheBytes)
+			m.meta = newMetaCache(2 * time.Second)
+		}
+	})
+	return m.mem, m.meta
 }
 
 func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, quality int) string {

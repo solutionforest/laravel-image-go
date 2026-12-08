@@ -5,11 +5,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	stdimage "image"
+	stdcolor "image/color"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"sync"
 
 	"github.com/gen2brain/webp"
 	"golang.org/x/image/bmp"
@@ -17,6 +19,10 @@ import (
 	// Register WebP decoder for image.Decode and image.DecodeConfig.
 	_ "golang.org/x/image/webp"
 )
+
+// encodeBufferPool recycles the scratch buffers used while encoding so repeated derivative
+// requests do not re-grow a multi-hundred-KB buffer from scratch every time.
+var encodeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 // DecodedImage holds the decoded NRGBA raster buffer and detected format.
 type DecodedImage struct {
@@ -90,28 +96,39 @@ func (d PureGoDriver) Decode(data []byte, maxPixels uint64) (*DecodedImage, erro
 // Encode encodes img to format using quality (1..100).
 func (PureGoDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byte, error) {
 	q := clampInt(quality, 1, 100)
-	var buf bytes.Buffer
+	buf, ok := encodeBufferPool.Get().(*bytes.Buffer)
+	if !ok {
+		buf = new(bytes.Buffer)
+	}
+	buf.Reset()
+	defer encodeBufferPool.Put(buf)
 
 	switch format {
 	case JPEG:
-		if err := jpeg.Encode(&buf, flattenWhite(img), &jpeg.Options{Quality: q}); err != nil {
+		// Opaque images need no white flattening; encode the NRGBA directly to avoid a
+		// full-size copy. JPEG ignores alpha, so this is only safe when fully opaque.
+		var target stdimage.Image = img
+		if !isOpaqueNRGBA(img) {
+			target = flattenWhite(img)
+		}
+		if err := jpeg.Encode(buf, target, &jpeg.Options{Quality: q}); err != nil {
 			return nil, newEncodeError(err.Error())
 		}
 	case PNG:
-		if err := png.Encode(&buf, img); err != nil {
+		if err := png.Encode(buf, img); err != nil {
 			return nil, newEncodeError(err.Error())
 		}
 	case WebP:
 		opts := webp.Options{Quality: q, Lossless: q == 100}
-		if err := webp.Encode(&buf, img, opts); err != nil {
+		if err := webp.Encode(buf, img, opts); err != nil {
 			return nil, newEncodeError(err.Error())
 		}
 	case GIF:
-		if err := gif.Encode(&buf, img, nil); err != nil {
+		if err := gif.Encode(buf, img, nil); err != nil {
 			return nil, newEncodeError(err.Error())
 		}
 	case BMP:
-		if err := bmp.Encode(&buf, img); err != nil {
+		if err := bmp.Encode(buf, img); err != nil {
 			return nil, newEncodeError(err.Error())
 		}
 	case AVIF:
@@ -120,19 +137,138 @@ func (PureGoDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]b
 		return nil, newUnsupportedFormatError(string(format))
 	}
 
-	return buf.Bytes(), nil
+	// Copy out of the pooled buffer: the returned slice outlives this call, but the buffer
+	// itself is recycled by the next encoder.
+	return bytes.Clone(buf.Bytes()), nil
 }
 
-func toNRGBA(src stdimage.Image) *stdimage.NRGBA {
-	if existing, ok := src.(*stdimage.NRGBA); ok && existing.Rect.Min == (stdimage.Point{}) {
-		cp := stdimage.NewNRGBA(existing.Rect)
-		copy(cp.Pix, existing.Pix)
-		return cp
+// isOpaqueNRGBA reports whether every pixel has full alpha.
+func isOpaqueNRGBA(img *stdimage.NRGBA) bool {
+	pix := img.Pix
+	for i := 3; i < len(pix); i += 4 {
+		if pix[i] != 0xFF {
+			return false
+		}
 	}
+	return true
+}
+
+// toNRGBA converts any decoded Go image into a fresh *image.NRGBA. It specialises the common
+// JPEG (YCbCr), greyscale, and RGBA cases so conversion is row-parallel instead of the
+// single-threaded generic draw.Draw path, and avoids an extra copy for NRGBA sources.
+func toNRGBA(src stdimage.Image) *stdimage.NRGBA {
+	switch s := src.(type) {
+	case *stdimage.NRGBA:
+		b := s.Bounds()
+		dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, b.Dx(), b.Dy()))
+		for y := range b.Dy() {
+			srcOff := (y+b.Min.Y)*s.Stride + b.Min.X*4
+			copy(dst.Pix[y*dst.Stride:y*dst.Stride+b.Dx()*4], s.Pix[srcOff:srcOff+b.Dx()*4])
+		}
+		return dst
+	case *stdimage.YCbCr:
+		return ycbcrToNRGBA(s)
+	case *stdimage.Gray:
+		return grayToNRGBA(s)
+	case *stdimage.RGBA:
+		return rgbaToNRGBA(s)
+	default:
+		b := src.Bounds()
+		dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, b.Dx(), b.Dy()))
+		draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+		return dst
+	}
+}
+
+// parallelRows splits [0, h) into GOMAXPROCS chunks and runs fn concurrently. It is defined
+// alongside the filter helpers (filters.go) and reused here for pixel conversion.
+
+func ycbcrToNRGBA(src *stdimage.YCbCr) *stdimage.NRGBA {
 	b := src.Bounds()
-	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	w, h := b.Dx(), b.Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	minX, minY := b.Min.X, b.Min.Y
+	parallelRows(h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sy := minY + y
+			rowOff := y * dst.Stride
+			for x := range w {
+				sx := minX + x
+				yo := src.YOffset(sx, sy)
+				co := src.COffset(sx, sy)
+				r, g, bl := stdcolor.YCbCrToRGB(src.Y[yo], src.Cb[co], src.Cr[co])
+				o := rowOff + x*4
+				dst.Pix[o] = r
+				dst.Pix[o+1] = g
+				dst.Pix[o+2] = bl
+				dst.Pix[o+3] = 0xFF
+			}
+		}
+	})
 	return dst
+}
+
+func grayToNRGBA(src *stdimage.Gray) *stdimage.NRGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	minX, minY := b.Min.X, b.Min.Y
+	parallelRows(h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			srcOff := (y+minY-src.Rect.Min.Y)*src.Stride + (minX - src.Rect.Min.X)
+			rowOff := y * dst.Stride
+			for x := range w {
+				v := src.Pix[srcOff+x]
+				o := rowOff + x*4
+				dst.Pix[o] = v
+				dst.Pix[o+1] = v
+				dst.Pix[o+2] = v
+				dst.Pix[o+3] = 0xFF
+			}
+		}
+	})
+	return dst
+}
+
+func rgbaToNRGBA(src *stdimage.RGBA) *stdimage.NRGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	minX, minY := b.Min.X, b.Min.Y
+	parallelRows(h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			srcOff := (y+minY-src.Rect.Min.Y)*src.Stride + (minX-src.Rect.Min.X)*4
+			rowOff := y * dst.Stride
+			for x := range w {
+				so := srcOff + x*4
+				a := src.Pix[so+3]
+				o := rowOff + x*4
+				switch a {
+				case 0xFF:
+					dst.Pix[o] = src.Pix[so]
+					dst.Pix[o+1] = src.Pix[so+1]
+					dst.Pix[o+2] = src.Pix[so+2]
+				case 0x00:
+					dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2] = 0, 0, 0
+				default:
+					// RGBA is alpha-premultiplied; NRGBA is not.
+					dst.Pix[o] = unpremultiply(src.Pix[so], a)
+					dst.Pix[o+1] = unpremultiply(src.Pix[so+1], a)
+					dst.Pix[o+2] = unpremultiply(src.Pix[so+2], a)
+				}
+				dst.Pix[o+3] = a
+			}
+		}
+	})
+	return dst
+}
+
+func unpremultiply(c, a uint8) uint8 {
+	v := (uint32(c)*0xFF + uint32(a)/2) / uint32(a)
+	if v > 0xFF {
+		return 0xFF
+	}
+	return uint8(v)
 }
 
 func flattenWhite(img *stdimage.NRGBA) *stdimage.RGBA {
