@@ -200,6 +200,8 @@ flowchart LR
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates WebP -> fallback + `Vary: Accept` |
 | `q` | `1..100` | Lossy output quality |
+| `icc` | `strip`, `keep` | Drop or keep the source ICC colour profile (default: keep; EXIF/GPS is always stripped) |
+| `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
 | `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
@@ -251,6 +253,8 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`). Names must match `[A-Za-z0-9_.-]+`; definitions may not contain `p`, `s`, or `exp` (set expiry per link instead) |
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 | `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
+| `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
+| `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
 
 ---
 

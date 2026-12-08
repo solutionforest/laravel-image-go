@@ -51,26 +51,28 @@ func ParseFit(s string) (Fit, error) {
 // Transform describes an on-the-fly dynamic image transformation using the canonical URL spec
 // shared byte-for-byte with solutionforest/laravel-image-rust.
 type Transform struct {
-	width           int
-	height          int
-	dpr             int
-	fit             Fit
-	position        Position
-	crop            *CropRect
-	background      *Background
-	rotate          int
-	flip            Flip
-	sharpen         int
-	contrast        int
-	brightness      int
-	gammaHundredths int // 10..1000; 0 or 100 means identity
-	saturation      int
-	blur            int
-	pixelate        int
-	filters         []Filter
-	format          OutputFormat
-	quality         int
-	expiresAt       int64 // optional unix expiry bound into the HMAC (exp); 0 means unset
+	width            int
+	height           int
+	dpr              int
+	fit              Fit
+	position         Position
+	crop             *CropRect
+	background       *Background
+	rotate           int
+	flip             Flip
+	sharpen          int
+	contrast         int
+	brightness       int
+	gammaHundredths  int // 10..1000; 0 or 100 means identity
+	saturation       int
+	blur             int
+	pixelate         int
+	filters          []Filter
+	format           OutputFormat
+	quality          int
+	stripICCOverride *bool // nil = unset; otherwise icc=strip (true) / icc=keep (false)
+	animFirst        bool  // anim=first
+	expiresAt        int64 // optional unix expiry bound into the HMAC (exp); 0 means unset
 }
 
 // Presets maps a preset name to a canonical query string such as "w=200&h=200&fit=cover&fm=auto".
@@ -221,6 +223,42 @@ func (t Transform) OutputFormat() OutputFormat { return t.format }
 // OutputQuality returns the configured URL q= setting (0 if unset).
 func (t Transform) OutputQuality() int { return t.quality }
 
+// StripICC drops the ICC profile from output (icc=strip); pass false for icc=keep.
+func (t Transform) StripICC(strip bool) Transform {
+	value := strip
+	t.stripICCOverride = &value
+	return t
+}
+
+// FirstFrame flattens an animated source to its first frame (anim=first).
+func (t Transform) FirstFrame() Transform {
+	t.animFirst = true
+	return t
+}
+
+// IsFirstFrame reports whether anim=first was requested.
+func (t Transform) IsFirstFrame() bool { return t.animFirst }
+
+// EffectiveStripICC resolves the URL icc override against the configured default.
+func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
+	if t.stripICCOverride != nil {
+		return *t.stripICCOverride
+	}
+	return defaultStrip
+}
+
+// IsIdentity reports whether the transform requests no pixel work and no re-encode, so an
+// animated source can be served verbatim.
+func (t Transform) IsIdentity() bool {
+	return t.width == 0 && t.height == 0 && t.dpr <= 1 &&
+		(t.fit == "" || t.fit == FitScaleDown) && t.position.IsCenter() &&
+		t.crop == nil && t.background == nil && t.rotate == 0 && t.flip == "" &&
+		t.sharpen == 0 && t.contrast == 0 && t.brightness == 0 &&
+		(t.gammaHundredths == 0 || t.gammaHundredths == 100) &&
+		t.saturation == 0 && t.blur == 0 && t.pixelate == 0 && len(t.filters) == 0 &&
+		t.format == "" && t.quality == 0 && t.stripICCOverride == nil && !t.animFirst
+}
+
 // ExpiresAt sets the signed URL expiry as a unix timestamp (exp), or clears it when unix is 0.
 // The value is bound into the HMAC; the dynamic route rejects the link with 403 once it passes.
 func (t Transform) ExpiresAt(unix int64) Transform {
@@ -310,6 +348,12 @@ func (t Transform) queryWith(includeExp bool) string {
 	if t.quality > 0 {
 		push("q", strconv.Itoa(t.quality))
 	}
+	if t.stripICCOverride != nil && *t.stripICCOverride {
+		push("icc", "strip")
+	}
+	if t.animFirst {
+		push("anim", "first")
+	}
 	if includeExp && t.expiresAt > 0 {
 		push("exp", strconv.FormatInt(t.expiresAt, 10))
 	}
@@ -321,7 +365,7 @@ func (t Transform) queryWith(includeExp bool) string {
 var paramOrder = []string{
 	"w", "h", "dpr", "fit", "pos", "crop", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
-	"filter", "fm", "q", "exp",
+	"filter", "fm", "q", "icc", "anim", "exp",
 }
 
 func knownParam(key string) bool {
@@ -583,6 +627,24 @@ func applyParam(t *Transform, key, val string) error {
 			return newInvalidParamError("q must be between 1 and 100")
 		}
 		t.quality = v
+	case "icc":
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "strip":
+			strip := true
+			t.stripICCOverride = &strip
+		case "keep":
+			keep := false
+			t.stripICCOverride = &keep
+		default:
+			return newInvalidParamError(fmt.Sprintf("icc must be strip or keep, not %q", val))
+		}
+	case "anim":
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "first":
+			t.animFirst = true
+		default:
+			return newInvalidParamError(fmt.Sprintf("anim must be first, not %q", val))
+		}
 	case "exp":
 		v, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
 		if err != nil || v <= 0 {

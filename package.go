@@ -60,6 +60,11 @@ type Config struct {
 	// (IMAGE_MEMORY_CACHE_BYTES, default 0 = disabled). When enabled, a short-TTL source
 	// metadata cache is enabled too, so warm requests skip storage entirely.
 	MemCacheBytes int64
+	// StripICC drops ICC colour profiles from output by default (IMAGE_STRIP_ICC, default false).
+	StripICC bool
+	// MaxFrames caps the frames decoded when resizing an animated source
+	// (IMAGE_MAX_FRAMES, default 200).
+	MaxFrames int
 	// Driver overrides the default PureGoDriver (optional).
 	Driver Driver
 }
@@ -73,6 +78,7 @@ func DefaultConfig() Config {
 		CachePath:    ".image-cache",
 		MaxAge:       31_536_000,
 		Route:        "/img",
+		MaxFrames:    200,
 		Driver:       PureGoDriver{},
 	}
 }
@@ -105,6 +111,9 @@ func (c Config) Validate() error {
 	}
 	if c.MemCacheBytes < 0 {
 		return errors.New("image: IMAGE_MEMORY_CACHE_BYTES must be zero or positive")
+	}
+	if c.MaxFrames <= 0 {
+		return errors.New("image: IMAGE_MAX_FRAMES must be greater than 0")
 	}
 	return nil
 }
@@ -177,6 +186,8 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 		cfg.Presets = presets
 	}
 	cfg.MemCacheBytes = int64(env.Int("IMAGE_MEMORY_CACHE_BYTES", 0))
+	cfg.StripICC = env.Bool("IMAGE_STRIP_ICC", cfg.StripICC)
+	cfg.MaxFrames = env.Int("IMAGE_MAX_FRAMES", cfg.MaxFrames)
 
 	for _, fn := range m.configure {
 		if fn != nil {
@@ -432,7 +443,8 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		return web.Fail(ErrTooLarge)
 	}
 
-	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, outQuality)
+	stripICC := transform.EffectiveStripICC(m.cfg.StripICC)
+	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, outQuality, stripICC)
 	etag := `W/"` + keyHash + `"`
 
 	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
@@ -486,6 +498,30 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			return nil, mapStorageErr(getErr)
 		}
 
+		// Detect animation from the container header. An identity request for an animated source
+		// is served verbatim so stickers keep their frames (and metadata is not re-encoded).
+		anim := detectAnimation(raw)
+		if anim.animated && transform.IsIdentity() && !stripICC {
+			if mem != nil {
+				mem.put(cacheFile, raw)
+			}
+			if putErr := cacheDisk.Put(workCtx, cacheFile, raw); putErr != nil {
+				return raw, nil
+			}
+			return raw, nil
+		}
+		if anim.animated {
+			if anim.frames > m.cfg.MaxFrames {
+				return nil, newTooManyFramesError(anim.frames, m.cfg.MaxFrames)
+			}
+			if anim.width > 0 && anim.height > 0 {
+				total := uint64(anim.width) * uint64(anim.height) * uint64(anim.frames)
+				if total > m.cfg.MaxPixels {
+					return nil, newTooLargeError(anim.width, anim.height, m.cfg.MaxPixels)
+				}
+			}
+		}
+
 		// Bound CPU concurrency to GOMAXPROCS only around decode/transform/encode.
 		sem := m.semaphore()
 		select {
@@ -495,15 +531,29 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			return nil, workCtx.Err()
 		}
 
-		img, decErr := m.Decode(raw)
-		if decErr != nil {
-			return nil, decErr
+		var encoded []byte
+		var encErr error
+		if anim.animated && !transform.IsFirstFrame() {
+			if anim.format == GIF && outFormat == GIF {
+				encoded, encErr = transformAnimatedGIF(raw, transform, m.cfg.MaxPixels, m.cfg.MaxFrames)
+			} else {
+				encErr = newUnsupportedFormatError(fmt.Sprintf(
+					"animated %s cannot be re-encoded as %s; add anim=first to flatten it", anim.format, outFormat))
+			}
+		} else {
+			img, decErr := m.Decode(raw)
+			if decErr != nil {
+				return nil, decErr
+			}
+			processed, applyErr := transform.ApplyWithLimit(img, m.cfg.MaxPixels)
+			if applyErr != nil {
+				return nil, applyErr
+			}
+			if stripICC {
+				processed.StripICC()
+			}
+			encoded, encErr = processed.Encode(outFormat, outQuality)
 		}
-		processed, applyErr := transform.ApplyWithLimit(img, m.cfg.MaxPixels)
-		if applyErr != nil {
-			return nil, applyErr
-		}
-		encoded, encErr := processed.Encode(outFormat, outQuality)
 		if encErr != nil {
 			return nil, encErr
 		}
@@ -570,7 +620,7 @@ func (m *Manager) memCache() (*lruCache, *metaCache) {
 	return m.mem, m.meta
 }
 
-func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, quality int) string {
+func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, quality int, stripICC bool) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(sourcePath))
 	_, _ = h.Write([]byte{0})
@@ -582,6 +632,11 @@ func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Form
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(format))
 	_, _ = h.Write([]byte{byte(quality)})
+	if stripICC {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 

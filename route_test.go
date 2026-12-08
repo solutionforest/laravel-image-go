@@ -5,6 +5,9 @@ import (
 	"context"
 	"fmt"
 	stdimage "image"
+	"image/color"
+	"image/color/palette"
+	"image/gif"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -603,5 +606,80 @@ func TestMemoryCacheServesWarmDerivative(t *testing.T) {
 	etag := strings.TrimSuffix(strings.TrimPrefix(rec3.Header().Get("ETag"), `W/"`), `"`)
 	if _, getErr := storage.From(ctx).Get(ctx, ".image-cache/photos/warm.png/"+etag+".png"); getErr != nil {
 		t.Fatalf("ClearCache left a stale in-memory entry; derivative was not regenerated: %v", getErr)
+	}
+}
+
+func makeRouteAnimatedGIF(frames, width, height int) []byte {
+	g := &gif.GIF{Config: stdimage.Config{Width: width, Height: height}}
+	for i := range frames {
+		pm := stdimage.NewPaletted(stdimage.Rect(0, 0, width, height), palette.Plan9)
+		fill := color.NRGBA{R: uint8(i * 20), G: 90, B: 130, A: 255}
+		for y := range height {
+			for x := range width {
+				pm.Set(x, y, fill)
+			}
+		}
+		g.Image = append(g.Image, pm)
+		g.Delay = append(g.Delay, 10)
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, g); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func TestAnimatedGIFRoutePassthroughAndFrameCap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+		cfg.MaxFrames = 3
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	seed := makeRouteAnimatedGIF(10, 40, 20)
+	ctx := app.Context(context.Background())
+	if putErr := storage.From(ctx).Put(ctx, "anim/sticker.gif", seed); putErr != nil {
+		t.Fatalf("put animated gif: %v", putErr)
+	}
+	get := func(u string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+u, nil))
+		return rec
+	}
+
+	identity, err := image.URL(ctx, "anim/sticker.gif", image.NewTransform())
+	if err != nil {
+		t.Fatalf("identity url: %v", err)
+	}
+	rec := get(identity)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identity GET = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), seed) {
+		t.Fatal("identity request must pass the animated source through verbatim")
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/gif" {
+		t.Fatalf("Content-Type = %q, want image/gif", ct)
+	}
+
+	resize, err := image.URL(ctx, "anim/sticker.gif", image.NewTransform().Width(20).Format(image.GIF))
+	if err != nil {
+		t.Fatalf("resize url: %v", err)
+	}
+	if rec := get(resize); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("frame-cap GET = %d, want 422", rec.Code)
 	}
 }
