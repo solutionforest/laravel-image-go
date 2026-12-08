@@ -337,13 +337,15 @@ func webpHasAlpha(chunks []riffChunk) bool {
 
 // sanitizeAnimatedWebP strips EXIF/XMP chunks (always) and the ICC profile (stripICC), updating
 // VP8X flags and the RIFF size. Non-WebP input is returned unchanged.
-func sanitizeAnimatedWebP(data []byte, stripICC bool) []byte {
+func sanitizeAnimatedWebP(data []byte, stripICC bool) ([]byte, bool) {
+	// Fail closed: a container we cannot fully parse may hide EXIF/XMP we cannot remove, so the
+	// caller must not serve the original bytes.
 	if len(data) < 12 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
-		return data
+		return nil, false
 	}
 	chunks, ok := parseRIFFChunks(data)
 	if !ok {
-		return data
+		return nil, false
 	}
 	hasMetadata := false
 	hasICC := false
@@ -356,7 +358,7 @@ func sanitizeAnimatedWebP(data []byte, stripICC bool) []byte {
 		}
 	}
 	if !hasMetadata && (!stripICC || !hasICC) {
-		return data
+		return data, true
 	}
 	out := make([]byte, 0, len(data))
 	out = append(out, []byte("RIFF\x00\x00\x00\x00WEBP")...)
@@ -384,7 +386,7 @@ func sanitizeAnimatedWebP(data []byte, stripICC bool) []byte {
 		}
 	}
 	binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
-	return out
+	return out, true
 }
 
 // webpCanvas derives canvas dimensions from a VP8L or VP8 image chunk.

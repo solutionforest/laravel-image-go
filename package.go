@@ -578,7 +578,11 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		if passthrough {
 			data := raw
 			if anim.format == WebP {
-				data = sanitizeAnimatedWebP(raw, stripICC)
+				sanitized, ok := sanitizeAnimatedWebP(raw, stripICC)
+				if !ok {
+					return nil, newDecodeError("malformed animated WebP container; refusing to pass through unsanitised metadata")
+				}
+				data = sanitized
 			}
 			if mem != nil {
 				mem.put(targetFile, data)

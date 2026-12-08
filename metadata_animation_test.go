@@ -336,15 +336,22 @@ func TestAnimatedWebPDetectionSanitizeAndTransforms(t *testing.T) {
 
 	icc := []byte("SFICC-animated-webp-profile")
 	withMeta := webpWithMetadata(base, icc)
-	if got := sanitizeAnimatedWebP(withMeta, false); bytes.Contains(got, []byte("EXIF")) ||
+	if got, ok := sanitizeAnimatedWebP(withMeta, false); !ok || bytes.Contains(got, []byte("EXIF")) ||
 		bytes.Contains(got, []byte("XMP ")) || bytes.Contains(got, []byte("GPS")) {
 		t.Fatal("sanitize should strip EXIF/XMP/GPS")
 	} else if !bytes.Contains(got, []byte("ICCP")) {
 		t.Fatal("ICC should be kept by default")
 	}
-	stripped := sanitizeAnimatedWebP(withMeta, true)
-	if bytes.Contains(stripped, []byte("ICCP")) {
+	stripped, ok := sanitizeAnimatedWebP(withMeta, true)
+	if !ok || bytes.Contains(stripped, []byte("ICCP")) {
 		t.Fatal("stripICC should remove ICCP")
+	}
+
+	// Fail closed: a truncated container (last chunk claims more bytes than exist) may hide
+	// EXIF we cannot remove, so it must never be passed through as-is.
+	truncated := withMeta[:len(withMeta)-3]
+	if got, ok := sanitizeAnimatedWebP(truncated, false); ok || got != nil {
+		t.Fatal("truncated WebP must fail closed instead of passing EXIF/GPS through")
 	}
 
 	// WebP -> GIF keeps every frame and resizes.
