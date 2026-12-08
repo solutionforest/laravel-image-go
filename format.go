@@ -128,7 +128,7 @@ func NegotiateAccept(accept string, fallback Format) Format {
 		zeroQ := false
 		for _, param := range parts[1:] {
 			p := strings.TrimSpace(param)
-			if qStr, ok := strings.CutPrefix(p, "q="); ok {
+			if qStr, ok := cutQParam(p); ok {
 				if q, err := strconv.ParseFloat(qStr, 64); err == nil && q <= 0 {
 					zeroQ = true
 				}
@@ -152,4 +152,11 @@ func NegotiateAccept(accept string, fallback Format) Format {
 	default:
 		return fallback
 	}
+}
+
+func cutQParam(param string) (string, bool) {
+	if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
+		return strings.TrimSpace(param[2:]), true
+	}
+	return "", false
 }

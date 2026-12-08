@@ -122,7 +122,8 @@ h, err := image.FromURLWithConfig("https://images.example.com/hero.jpg", image.R
 	MaxBytes:     16 << 20,
 	Timeout:      5 * time.Second,
 })
-i := image.NewCanvasWithColor(800, 600, image.RGB(18, 24, 38))```
+i := image.NewCanvasWithColor(800, 600, image.RGB(18, 24, 38))
+```
 
 `FromURL` / `FromURLWithConfig` are the fluent API (Laravel PHP `Image::fromUrl` parity). They are not wired into the signed HTTP route in v1. Remote fetching is HTTPS-only by default, honours an optional host allowlist, rejects loopback/private/link-local/metadata addresses (re-checked on every redirect, max 3 hops), caps the body size and duration, and validates the response content type before decoding.
 
