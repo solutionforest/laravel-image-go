@@ -1,0 +1,474 @@
+package image
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+
+	"golang.org/x/sync/singleflight"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/routing"
+	"go.laravel.com/storage"
+	"go.laravel.com/web"
+)
+
+// maxSourceBytes is the largest source image the dynamic route will read (64 MiB).
+const maxSourceBytes int64 = 64 << 20
+
+// Config controls image decoding limits, signed dynamic URLs, caching, and output defaults.
+type Config struct {
+	// MaxPixels limits source and output pixel count (IMAGE_MAX_PIXELS, default 40_000_000).
+	MaxPixels uint64
+	// MaxDimension limits requested width/height after dpr (IMAGE_MAX_DIMENSION, default 4000).
+	MaxDimension int
+	// Quality sets default lossy encoding quality 1..100 (IMAGE_QUALITY, default 80).
+	Quality int
+	// Format sets default output format when URL omits fm (IMAGE_FORMAT, default extension or jpg).
+	Format Format
+	// SignKey sets HMAC-SHA256 signing key (IMAGE_SIGN_KEY, falls back to APP_KEY).
+	SignKey string
+	// SourceDisk names the storage disk for source images (IMAGE_SOURCE_DISK, default app disk).
+	SourceDisk string
+	// CacheDisk names the storage disk for cached derivatives (IMAGE_CACHE_DISK, default app disk).
+	CacheDisk string
+	// CachePath is the subdirectory on CacheDisk (IMAGE_CACHE_PATH, default ".image-cache").
+	CachePath string
+	// MaxAge sets Cache-Control max-age seconds (IMAGE_MAX_AGE, default 31536000).
+	MaxAge int
+	// Private emits Cache-Control: private (IMAGE_PRIVATE, default false).
+	Private bool
+	// Route sets the dynamic route prefix (IMAGE_ROUTE, default "/img"; empty disables route).
+	Route string
+	// Driver overrides the default PureGoDriver (optional).
+	Driver Driver
+}
+
+// DefaultConfig returns safe production defaults.
+func DefaultConfig() Config {
+	return Config{
+		MaxPixels:    DefaultMaxPixels,
+		MaxDimension: 4000,
+		Quality:      DefaultQuality,
+		CachePath:    ".image-cache",
+		MaxAge:       31_536_000,
+		Route:        "/img",
+		Driver:       PureGoDriver{},
+	}
+}
+
+// Validate checks configuration invariants at application startup.
+func (c Config) Validate() error {
+	if c.MaxPixels == 0 {
+		return errors.New("image: IMAGE_MAX_PIXELS must be greater than 0")
+	}
+	if c.MaxDimension <= 0 {
+		return errors.New("image: IMAGE_MAX_DIMENSION must be greater than 0")
+	}
+	if c.Quality < 1 || c.Quality > 100 {
+		return errors.New("image: IMAGE_QUALITY must be between 1 and 100")
+	}
+	if c.Route != "" && !strings.HasPrefix(c.Route, "/") {
+		return errors.New("image: IMAGE_ROUTE must start with '/' or be empty")
+	}
+	trimmed := strings.Trim(c.CachePath, "/")
+	if trimmed == "" || strings.ContainsRune(trimmed, '\\') {
+		return errors.New("image: IMAGE_CACHE_PATH must be a relative directory below the disk root")
+	}
+	for part := range strings.SplitSeq(trimmed, "/") {
+		if part == "" || part == "." || part == ".." {
+			return errors.New("image: IMAGE_CACHE_PATH must not contain empty, '.', or '..' segments")
+		}
+	}
+	return nil
+}
+
+// Manager is the Laravel Go package and service providing fluent image loading, signed URL
+// generation, dynamic on-the-fly serving, and cache clearing.
+type Manager struct {
+	configure []func(cfg *Config)
+	cfg       Config
+	flights   singleflight.Group
+	semOnce   sync.Once
+	sem       chan struct{}
+}
+
+// New constructs a new Laravel Go image Package ready for laravel.Options{Packages: ...}.
+func New(configure ...func(cfg *Config)) *Manager {
+	m := &Manager{configure: configure}
+	cfg := DefaultConfig()
+	for _, fn := range configure {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	if cfg.Driver == nil {
+		cfg.Driver = PureGoDriver{}
+	}
+	m.cfg = cfg
+	return m
+}
+
+// From retrieves the installed *Manager from a Laravel Go context.
+func From(ctx context.Context) *Manager {
+	return laravel.ServicesOf[*Manager](ctx)
+}
+
+// Config returns the active configuration.
+func (m *Manager) Config() Config { return m.cfg }
+
+// Register implements laravel.Package, loading IMAGE_* environment settings, registering the
+// Manager service, mounting the signed dynamic route on Bare routes, and adding image:clear.
+func (m *Manager) Register(app *laravel.Registrar) error {
+	env := app.Env()
+	cfg := DefaultConfig()
+	cfg.MaxPixels = uint64(env.Int("IMAGE_MAX_PIXELS", int(cfg.MaxPixels)))
+	cfg.MaxDimension = env.Int("IMAGE_MAX_DIMENSION", cfg.MaxDimension)
+	cfg.Quality = env.Int("IMAGE_QUALITY", cfg.Quality)
+	if fmStr := env.String("IMAGE_FORMAT", ""); fmStr != "" {
+		f, err := ParseFormat(fmStr)
+		if err != nil {
+			return fmt.Errorf("image: IMAGE_FORMAT: %w", err)
+		}
+		cfg.Format = f
+	}
+	cfg.SignKey = env.String("IMAGE_SIGN_KEY", "")
+	cfg.SourceDisk = env.String("IMAGE_SOURCE_DISK", "")
+	cfg.CacheDisk = env.String("IMAGE_CACHE_DISK", "")
+	cfg.CachePath = env.String("IMAGE_CACHE_PATH", cfg.CachePath)
+	cfg.MaxAge = env.Int("IMAGE_MAX_AGE", cfg.MaxAge)
+	cfg.Private = env.Bool("IMAGE_PRIVATE", cfg.Private)
+	cfg.Route = env.String("IMAGE_ROUTE", cfg.Route)
+
+	for _, fn := range m.configure {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	if cfg.Driver == nil {
+		cfg.Driver = PureGoDriver{}
+	}
+	if cfg.SignKey == "" && app.Config() != nil {
+		cfg.SignKey = app.Config().App.Key
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if cfg.Route != "" && cfg.SignKey == "" {
+		return errors.New("image: set IMAGE_SIGN_KEY or APP_KEY to sign image URLs")
+	}
+
+	m.cfg = cfg
+	app.Services(m)
+
+	if cfg.Route != "" {
+		prefix := strings.TrimRight(cfg.Route, "/")
+		app.Bare(func(route *routing.Router, _ *config.Config) {
+			route.Get(prefix+"/{path...}", m.Show)
+		})
+	}
+
+	app.Commands(&clearCommand{manager: m})
+
+	return nil
+}
+
+type clearCommand struct {
+	manager *Manager
+}
+
+func (*clearCommand) Name() string        { return "image:clear" }
+func (*clearCommand) Description() string { return "Delete cached dynamic image derivatives" }
+func (*clearCommand) Arguments() []laravel.Argument {
+	return []laravel.Argument{{Name: "path", Description: "Optional source image path or folder prefix"}}
+}
+
+func (cmd *clearCommand) Run(ctx context.Context, c *console.Console) error {
+	var target string
+	if len(c.Args) > 0 {
+		target = c.Args[0]
+	}
+	if err := cmd.manager.ClearCache(ctx, target); err != nil {
+		return err
+	}
+	if target != "" {
+		c.Successf("Cleared cached images for %q.", target)
+	} else {
+		c.Success("Cleared all cached images.")
+	}
+	return nil
+}
+
+// URL builds a signed dynamic image URL using the Manager's configured route and signing key.
+func (m *Manager) URL(sourcePath string, t Transform) (string, error) {
+	if m.cfg.SignKey == "" {
+		return "", errors.New("image: signing key is empty; set IMAGE_SIGN_KEY or APP_KEY")
+	}
+	return SignedURL(m.cfg.Route, m.cfg.SignKey, sourcePath, t)
+}
+
+// URL builds a signed dynamic image URL using the Manager installed in ctx.
+func URL(ctx context.Context, sourcePath string, t Transform) (string, error) {
+	return From(ctx).URL(sourcePath, t)
+}
+
+// Decode decodes bytes using the Manager's pixel limit and configured Driver.
+func (m *Manager) Decode(data []byte) (*Image, error) {
+	return FromBytesWithDriver(data, m.cfg.MaxPixels, m.cfg.Driver)
+}
+
+// Upload decodes an uploaded file using the Manager's pixel limit and configured Driver.
+func (m *Manager) Upload(upload *web.Upload) (*Image, error) {
+	if upload == nil {
+		return nil, errors.New("image: upload is nil")
+	}
+	f, err := upload.Open()
+	if err != nil {
+		return nil, fmt.Errorf("image: opening upload %s: %w", upload.Name, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := readAllWithLimit(f, maxSourceBytes)
+	if err != nil {
+		return nil, err
+	}
+	return m.Decode(data)
+}
+
+// Load reads and decodes an image from a storage disk using the Manager's limits and Driver.
+func (m *Manager) Load(ctx context.Context, disk *storage.Disk, sourcePath string) (*Image, error) {
+	if disk == nil {
+		disk = m.resolveDisk(ctx, m.cfg.SourceDisk)
+	}
+	data, err := disk.GetWithLimit(ctx, sourcePath, maxSourceBytes)
+	if err != nil {
+		return nil, mapStorageErr(err)
+	}
+	return m.Decode(data)
+}
+
+// ClearCache removes all cached derivatives (or those under sourcePath) on the cache disk.
+func (m *Manager) ClearCache(ctx context.Context, sourcePath string) error {
+	root := strings.Trim(m.cfg.CachePath, "/")
+	dir := root
+	if sourcePath != "" {
+		norm, err := NormalizePath(sourcePath)
+		if err != nil {
+			return err
+		}
+		dir = root + "/" + norm
+	}
+	disk := m.resolveDisk(ctx, m.cfg.CacheDisk)
+	return disk.DeleteDirectory(ctx, dir)
+}
+
+// Show is the Laravel Go handler serving signed dynamic transforms at GET /img/{path...}.
+func (m *Manager) Show(r *web.Request) *web.Response {
+	rawPath := r.PathValue("path")
+	sourcePath, err := NormalizePath(rawPath)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	transform, sig, err := ParseTransform(r.URL.RawQuery)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if sig == "" || !Verify(m.cfg.SignKey, sourcePath, transform, sig) {
+		return web.Fail(ErrInvalidSignature)
+	}
+	if err := transform.Validate(m.cfg); err != nil {
+		return web.Fail(err)
+	}
+
+	accept := r.Header.Get("Accept")
+	varyAccept := transform.OutputFormat() == FormatAuto
+	outFormat := transform.ResolveFormat(sourcePath, accept, m.cfg.Format)
+	outQuality := transform.OutputQuality()
+	if outQuality == 0 {
+		outQuality = m.cfg.Quality
+	}
+
+	sourceDisk := m.resolveDisk(r, m.cfg.SourceDisk)
+	size, err := sourceDisk.Size(r, sourcePath)
+	if err != nil {
+		return web.Fail(mapStorageErr(err))
+	}
+	if size > maxSourceBytes {
+		return web.Fail(ErrTooLarge)
+	}
+	var modUnix int64
+	if modTime, err := sourceDisk.LastModified(r, sourcePath); err == nil {
+		modUnix = modTime.Unix()
+	}
+
+	keyHash := cacheHash(sourcePath, size, modUnix, transform, outFormat, outQuality)
+	etag := `W/"` + keyHash + `"`
+
+	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
+		resp := web.NoContent().
+			WithStatus(http.StatusNotModified).
+			WithHeader("ETag", etag).
+			WithHeader("Cache-Control", cacheControlHeader(m.cfg.MaxAge, m.cfg.Private))
+		if varyAccept {
+			resp = resp.WithHeader("Vary", "Accept")
+		}
+		return resp
+	}
+
+	cacheDisk := m.resolveDisk(r, m.cfg.CacheDisk)
+	cacheRoot := strings.Trim(m.cfg.CachePath, "/")
+	cacheFile := fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, keyHash, outFormat.Extension())
+
+	// Fast path: cache hit
+	if cached, err := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); err == nil {
+		return m.buildResponse(cached, outFormat, etag, varyAccept)
+	}
+
+	// Singleflight deduplication per derivative key
+	val, err, _ := m.flights.Do(cacheFile, func() (any, error) {
+		// Re-check cache after winning singleflight
+		if cached, err := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); err == nil {
+			return cached, nil
+		}
+
+		// Bound CPU concurrency to GOMAXPROCS
+		sem := m.semaphore()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+
+		raw, err := sourceDisk.GetWithLimit(r, sourcePath, maxSourceBytes)
+		if err != nil {
+			return nil, mapStorageErr(err)
+		}
+		img, err := m.Decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		processed, err := transform.ApplyWithLimit(img, m.cfg.MaxPixels)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := processed.Encode(outFormat, outQuality)
+		if err != nil {
+			return nil, err
+		}
+		_ = cacheDisk.Put(r, cacheFile, encoded)
+		return encoded, nil
+	})
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return m.buildResponse(val.([]byte), outFormat, etag, varyAccept)
+}
+
+func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool) *web.Response {
+	h := make(http.Header)
+	h.Set("Content-Type", format.MimeType())
+	h.Set("ETag", etag)
+	h.Set("Cache-Control", cacheControlHeader(m.cfg.MaxAge, m.cfg.Private))
+	h.Set("X-Content-Type-Options", "nosniff")
+	if varyAccept {
+		h.Set("Vary", "Accept")
+	}
+	return &web.Response{
+		Status: http.StatusOK,
+		Header: h,
+		Body:   data,
+	}
+}
+
+func (m *Manager) resolveDisk(ctx context.Context, name string) *storage.Disk {
+	d := storage.From(ctx)
+	if name != "" {
+		return d.Disk(name)
+	}
+	return d
+}
+
+func (m *Manager) semaphore() chan struct{} {
+	m.semOnce.Do(func() {
+		m.sem = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
+	})
+	return m.sem
+}
+
+func cacheHash(sourcePath string, size, modUnix int64, t Transform, format Format, quality int) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(sourcePath))
+	_, _ = h.Write([]byte{0})
+	var buf [16]byte
+	binary.LittleEndian.PutUint64(buf[0:8], uint64(size))
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(modUnix))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte(t.Query()))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(format))
+	_, _ = h.Write([]byte{byte(quality)})
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func cacheControlHeader(maxAge int, private bool) string {
+	if private {
+		return fmt.Sprintf("private, max-age=%d", maxAge)
+	}
+	return fmt.Sprintf("public, max-age=%d, immutable", maxAge)
+}
+
+func ifNoneMatchHit(header, etag string) bool {
+	if header == "" {
+		return false
+	}
+	norm := strings.TrimPrefix(etag, "W/")
+	for candidate := range strings.SplitSeq(header, ",") {
+		c := strings.TrimSpace(candidate)
+		if c == "*" || c == etag || strings.TrimPrefix(c, "W/") == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func mapStorageErr(err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
+		return ErrNotFound
+	}
+	if errors.Is(err, storage.ErrTooLarge) {
+		return ErrTooLarge
+	}
+	return err
+}
+
+func readAllWithLimit(r interface{ Read([]byte) (int, error) }, limit int64) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			if int64(len(out))+int64(n) > limit {
+				return nil, ErrTooLarge
+			}
+			out = append(out, buf[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, fs.ErrClosed) || err.Error() == "EOF" {
+				return out, nil
+			}
+			return nil, err
+		}
+	}
+}

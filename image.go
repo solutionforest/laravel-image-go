@@ -1,0 +1,1016 @@
+package image
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	stdimage "image"
+	"image/color"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+
+	"golang.org/x/image/draw"
+
+	"go.laravel.com/storage"
+	"go.laravel.com/web"
+)
+
+const (
+	// DefaultMaxPixels is the default pixel-count guardrail (40 megapixels).
+	DefaultMaxPixels uint64 = 40_000_000
+	// DefaultQuality is the default lossy output quality (1..100).
+	DefaultQuality = 80
+)
+
+// Position specifies an anchor or normalized focal point for Cover, Contain, and Place.
+type Position struct {
+	name   string
+	focalX int // 0..100
+	focalY int // 0..100
+	custom bool
+}
+
+var (
+	Center      = Position{name: "center", focalX: 50, focalY: 50}
+	Top         = Position{name: "top", focalX: 50, focalY: 0}
+	Bottom      = Position{name: "bottom", focalX: 50, focalY: 100}
+	Left        = Position{name: "left", focalX: 0, focalY: 50}
+	Right       = Position{name: "right", focalX: 100, focalY: 50}
+	TopLeft     = Position{name: "top-left", focalX: 0, focalY: 0}
+	TopRight    = Position{name: "top-right", focalX: 100, focalY: 0}
+	BottomLeft  = Position{name: "bottom-left", focalX: 0, focalY: 100}
+	BottomRight = Position{name: "bottom-right", focalX: 100, focalY: 100}
+)
+
+// Focal creates a focal position from normalized coordinates in 0.0..1.0.
+func Focal(x, y float64) Position {
+	fx := clampInt(int(math.Round(x*100.0)), 0, 100)
+	fy := clampInt(int(math.Round(y*100.0)), 0, 100)
+	return Position{focalX: fx, focalY: fy, custom: true}
+}
+
+// Ratios returns normalized (fx, fy) in 0.0..1.0.
+func (p Position) Ratios() (float64, float64) {
+	if !p.custom && p.name == "" {
+		return 0.5, 0.5
+	}
+	return float64(p.focalX) / 100.0, float64(p.focalY) / 100.0
+}
+
+// IsCenter reports whether p is the default center anchor.
+func (p Position) IsCenter() bool {
+	return !p.custom && (p.name == "" || p.name == "center")
+}
+
+// String returns the canonical query parameter value.
+func (p Position) String() string {
+	if p.custom {
+		return fmt.Sprintf("%.2f,%.2f", float64(p.focalX)/100.0, float64(p.focalY)/100.0)
+	}
+	if p.name == "" {
+		return "center"
+	}
+	return p.name
+}
+
+// ParsePosition parses an anchor name or "fx,fy" focal coordinates.
+func ParsePosition(s string) (Position, error) {
+	trimmed := strings.TrimSpace(s)
+	switch strings.ToLower(trimmed) {
+	case "center":
+		return Center, nil
+	case "top":
+		return Top, nil
+	case "bottom":
+		return Bottom, nil
+	case "left":
+		return Left, nil
+	case "right":
+		return Right, nil
+	case "top-left":
+		return TopLeft, nil
+	case "top-right":
+		return TopRight, nil
+	case "bottom-left":
+		return BottomLeft, nil
+	case "bottom-right":
+		return BottomRight, nil
+	}
+	xs, ys, ok := strings.Cut(trimmed, ",")
+	if !ok {
+		return Position{}, newInvalidParamError(fmt.Sprintf("invalid position %q", s))
+	}
+	fx, err := strconv.ParseFloat(strings.TrimSpace(xs), 64)
+	if err != nil || fx < 0 || fx > 1 || math.IsNaN(fx) {
+		return Position{}, newInvalidParamError(fmt.Sprintf("invalid focal x in %q", s))
+	}
+	fy, err := strconv.ParseFloat(strings.TrimSpace(ys), 64)
+	if err != nil || fy < 0 || fy > 1 || math.IsNaN(fy) {
+		return Position{}, newInvalidParamError(fmt.Sprintf("invalid focal y in %q", s))
+	}
+	return Focal(fx, fy), nil
+}
+
+// Flip represents mirroring direction(s).
+type Flip string
+
+const (
+	FlipHorizontal Flip = "h"
+	FlipVertical   Flip = "v"
+	FlipBoth       Flip = "hv"
+)
+
+// ParseFlip parses h, v, or hv.
+func ParseFlip(s string) (Flip, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "h", "horizontal":
+		return FlipHorizontal, nil
+	case "v", "vertical":
+		return FlipVertical, nil
+	case "hv", "vh", "both":
+		return FlipBoth, nil
+	default:
+		return "", newInvalidParamError(fmt.Sprintf("flip must be h, v, or hv, not %q", s))
+	}
+}
+
+// CropRect specifies an explicit pixel crop rectangle (w,h,x,y).
+type CropRect struct {
+	Width, Height, X, Y int
+}
+
+// String returns the canonical "w,h,x,y" form.
+func (c CropRect) String() string {
+	return fmt.Sprintf("%d,%d,%d,%d", c.Width, c.Height, c.X, c.Y)
+}
+
+// ParseCropRect parses "w,h,x,y".
+func ParseCropRect(s string) (CropRect, error) {
+	parts := strings.Split(s, ",")
+	if len(parts) != 4 {
+		return CropRect{}, newInvalidParamError(fmt.Sprintf("crop must be w,h,x,y, not %q", s))
+	}
+	vals := make([]int, 4)
+	for i, p := range parts {
+		v, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || v < 0 {
+			return CropRect{}, newInvalidParamError(fmt.Sprintf("invalid crop integer %q in %q", p, s))
+		}
+		vals[i] = v
+	}
+	if vals[0] <= 0 || vals[1] <= 0 {
+		return CropRect{}, newInvalidParamError("crop width and height must be greater than 0")
+	}
+	return CropRect{Width: vals[0], Height: vals[1], X: vals[2], Y: vals[3]}, nil
+}
+
+// Image is a fluent, chainable raster image with Laravel PHP 13 parity and rich filters.
+// Any error encountered during chaining is retained and returned by Encode, Bytes, Save,
+// Store*, or Response.
+type Image struct {
+	nrgba   *stdimage.NRGBA
+	format  Format
+	quality int
+	driver  Driver
+	err     error
+}
+
+// NewCanvas creates a blank transparent RGBA image (defaults to PNG encoding).
+func NewCanvas(width, height int) *Image {
+	return NewCanvasWithColor(width, height, Transparent)
+}
+
+// NewCanvasWithColor creates a solid-color RGBA image.
+func NewCanvasWithColor(width, height int, c Color) *Image {
+	w := max(1, width)
+	h := max(1, height)
+	img := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	fillNRGBA(img, c)
+	return &Image{
+		nrgba:   img,
+		format:  PNG,
+		quality: DefaultQuality,
+		driver:  PureGoDriver{},
+	}
+}
+
+// FromNRGBA wraps an existing *image.NRGBA (copied for safety).
+func FromNRGBA(src *stdimage.NRGBA, format Format) *Image {
+	return &Image{
+		nrgba:   toNRGBA(src),
+		format:  format,
+		quality: DefaultQuality,
+		driver:  PureGoDriver{},
+	}
+}
+
+// FromBytes decodes image bytes using DefaultMaxPixels.
+func FromBytes(data []byte) (*Image, error) {
+	return FromBytesWithLimit(data, DefaultMaxPixels)
+}
+
+// FromBytesWithLimit decodes image bytes enforcing maxPixels before full pixel decoding.
+func FromBytesWithLimit(data []byte, maxPixels uint64) (*Image, error) {
+	return FromBytesWithDriver(data, maxPixels, PureGoDriver{})
+}
+
+// FromBytesWithDriver decodes image bytes using a custom Driver.
+func FromBytesWithDriver(data []byte, maxPixels uint64, driver Driver) (*Image, error) {
+	decoded, err := driver.Decode(data, maxPixels)
+	if err != nil {
+		return nil, err
+	}
+	return &Image{
+		nrgba:   decoded.NRGBA,
+		format:  decoded.Format,
+		quality: DefaultQuality,
+		driver:  driver,
+	}, nil
+}
+
+// FromBase64 decodes a raw Base64 string or a data:image/...;base64,... URI.
+func FromBase64(encoded string) (*Image, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if _, payload, found := strings.Cut(trimmed, ";base64,"); found {
+		trimmed = strings.TrimSpace(payload)
+	}
+	data, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(trimmed, "="))
+		if err != nil {
+			return nil, newDecodeError(fmt.Sprintf("invalid base64: %v", err))
+		}
+	}
+	return FromBytes(data)
+}
+
+// FromPath reads and decodes a local file.
+func FromPath(filePath string) (*Image, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("image: opening %s: %w", filePath, err)
+	}
+	return FromBytes(data)
+}
+
+// FromReader reads all bytes from r and decodes an image.
+func FromReader(r io.Reader) (*Image, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("image: reading: %w", err)
+	}
+	return FromBytes(data)
+}
+
+// FromUpload decodes an uploaded file from a Laravel Go request.
+func FromUpload(upload *web.Upload) (*Image, error) {
+	if upload == nil {
+		return nil, errors.New("image: upload is nil")
+	}
+	f, err := upload.Open()
+	if err != nil {
+		return nil, fmt.Errorf("image: opening upload %s: %w", upload.Name, err)
+	}
+	defer func() { _ = f.Close() }()
+	return FromReader(f)
+}
+
+// FromStorage loads and decodes an image from a Laravel Go storage disk.
+func FromStorage(ctx context.Context, disk *storage.Disk, filePath string) (*Image, error) {
+	data, err := disk.GetWithLimit(ctx, filePath, maxSourceBytes)
+	if err != nil {
+		return nil, fmt.Errorf("image: loading %s: %w", filePath, err)
+	}
+	return FromBytes(data)
+}
+
+// Clone returns an independent deep copy of img.
+func (img *Image) Clone() *Image {
+	if img == nil {
+		return nil
+	}
+	cp := *img
+	if img.nrgba != nil {
+		cp.nrgba = toNRGBA(img.nrgba)
+	}
+	return &cp
+}
+
+// WithDriver swaps the encoding driver on this image (Laravel ->using('vips') parity).
+func (img *Image) WithDriver(driver Driver) *Image {
+	if driver != nil {
+		img.driver = driver
+	}
+	return img
+}
+
+// Err returns the first error recorded in the chain, if any.
+func (img *Image) Err() error { return img.err }
+
+// Width returns the image width in pixels.
+func (img *Image) Width() int {
+	if img.nrgba == nil {
+		return 0
+	}
+	return img.nrgba.Bounds().Dx()
+}
+
+// Height returns the image height in pixels.
+func (img *Image) Height() int {
+	if img.nrgba == nil {
+		return 0
+	}
+	return img.nrgba.Bounds().Dy()
+}
+
+// Dimensions returns (width, height) in pixels.
+func (img *Image) Dimensions() (int, int) { return img.Width(), img.Height() }
+
+// Format returns the target output format.
+func (img *Image) Format() Format { return img.format }
+
+// MimeType returns the target output MIME type.
+func (img *Image) MimeType() string { return img.format.MimeType() }
+
+// Extension returns the target output file extension without leading dot.
+func (img *Image) Extension() string { return img.format.Extension() }
+
+// DominantColor computes the alpha-weighted average color of the image.
+func (img *Image) DominantColor() Color {
+	if img.nrgba == nil {
+		return Black
+	}
+	return dominantColorNRGBA(img.nrgba)
+}
+
+// NRGBA returns the underlying pixel buffer.
+func (img *Image) NRGBA() *stdimage.NRGBA { return img.nrgba }
+
+// -----------------------------------------------------------------------------
+// Geometry operations
+// -----------------------------------------------------------------------------
+
+// Resize resizes the image to exact dimensions using Catmull-Rom resampling.
+func (img *Image) Resize(width, height int) *Image {
+	if img.err != nil {
+		return img
+	}
+	w, h := max(1, width), max(1, height)
+	if w == img.Width() && h == img.Height() {
+		return img
+	}
+	img.nrgba = resizeNRGBA(img.nrgba, w, h)
+	return img
+}
+
+// Scale proportionally scales to fit inside width/height (0 means unconstrained; may upscale).
+func (img *Image) Scale(width, height int) *Image {
+	if img.err != nil {
+		return img
+	}
+	tw, th := scaledSize(img.Width(), img.Height(), width, height, true)
+	return img.Resize(tw, th)
+}
+
+// ScaleDown proportionally scales down to fit inside width/height (never upscales).
+func (img *Image) ScaleDown(width, height int) *Image {
+	if img.err != nil {
+		return img
+	}
+	tw, th := scaledSize(img.Width(), img.Height(), width, height, false)
+	return img.Resize(tw, th)
+}
+
+// Cover resizes and center-crops to fill width x height completely.
+func (img *Image) Cover(width, height int) *Image {
+	return img.CoverAt(width, height, Center)
+}
+
+// CoverAt resizes and crops around pos to fill width x height completely.
+func (img *Image) CoverAt(width, height int, pos Position) *Image {
+	if img.err != nil {
+		return img
+	}
+	dstW, dstH := max(1, width), max(1, height)
+	srcW, srcH := img.Width(), img.Height()
+
+	scale := math.Max(float64(dstW)/float64(srcW), float64(dstH)/float64(srcH))
+	scaledW := max(dstW, int(math.Round(float64(srcW)*scale)))
+	scaledH := max(dstH, int(math.Round(float64(srcH)*scale)))
+
+	resized := img.nrgba
+	if scaledW != srcW || scaledH != srcH {
+		resized = resizeNRGBA(img.nrgba, scaledW, scaledH)
+	}
+	fx, fy := pos.Ratios()
+	x := clampInt(int(math.Round(float64(scaledW-dstW)*fx)), 0, scaledW-dstW)
+	y := clampInt(int(math.Round(float64(scaledH-dstH)*fy)), 0, scaledH-dstH)
+	img.nrgba = cropNRGBA(resized, dstW, dstH, x, y)
+	return img
+}
+
+// Contain resizes proportionally inside width x height, padding empty space with bg.
+func (img *Image) Contain(width, height int, bg Background) *Image {
+	return img.ContainAt(width, height, Center, bg)
+}
+
+// ContainAt resizes proportionally inside width x height, anchored at pos with bg fill.
+func (img *Image) ContainAt(width, height int, pos Position, bg Background) *Image {
+	if img.err != nil {
+		return img
+	}
+	dstW, dstH := max(1, width), max(1, height)
+	fill := bg.Resolve(img.nrgba)
+	fitW, fitH := scaledSize(img.Width(), img.Height(), dstW, dstH, true)
+
+	resized := img.nrgba
+	if fitW != img.Width() || fitH != img.Height() {
+		resized = resizeNRGBA(img.nrgba, fitW, fitH)
+	}
+	canvas := stdimage.NewNRGBA(stdimage.Rect(0, 0, dstW, dstH))
+	fillNRGBA(canvas, fill)
+
+	fx, fy := pos.Ratios()
+	ox := clampInt(int(math.Round(float64(dstW-fitW)*fx)), 0, dstW-fitW)
+	oy := clampInt(int(math.Round(float64(dstH-fitH)*fy)), 0, dstH-fitH)
+	blitAlpha(canvas, resized, ox, oy, 100)
+	img.nrgba = canvas
+	return img
+}
+
+// Crop extracts a width x height rectangle starting at (x, y), clamped to bounds.
+func (img *Image) Crop(width, height, x, y int) *Image {
+	if img.err != nil {
+		return img
+	}
+	srcW, srcH := img.Width(), img.Height()
+	cx := clampInt(x, 0, max(0, srcW-1))
+	cy := clampInt(y, 0, max(0, srcH-1))
+	cw := clampInt(width, 1, srcW-cx)
+	ch := clampInt(height, 1, srcH-cy)
+	img.nrgba = cropNRGBA(img.nrgba, cw, ch, cx, cy)
+	return img
+}
+
+// -----------------------------------------------------------------------------
+// Orientation, rotation, flip, adjustments & filters
+// -----------------------------------------------------------------------------
+
+// Orient ensures EXIF orientation is applied (applied automatically on Decode).
+func (img *Image) Orient() *Image { return img }
+
+// Rotate rotates clockwise by degrees, filling newly exposed corners with bg.
+func (img *Image) Rotate(degrees int, bg Background) *Image {
+	if img.err != nil {
+		return img
+	}
+	deg := ((degrees % 360) + 360) % 360
+	switch deg {
+	case 0:
+		return img
+	case 90:
+		img.nrgba = rotate90NRGBA(img.nrgba)
+	case 180:
+		img.nrgba = rotate180NRGBA(img.nrgba)
+	case 270:
+		img.nrgba = rotate270NRGBA(img.nrgba)
+	default:
+		img.nrgba = rotateArbitraryNRGBA(img.nrgba, float64(deg), bg.Resolve(img.nrgba))
+	}
+	return img
+}
+
+// FlipHorizontal mirrors left-to-right.
+func (img *Image) FlipHorizontal() *Image {
+	if img.err != nil {
+		return img
+	}
+	img.nrgba = flipHorizontalNRGBA(img.nrgba)
+	return img
+}
+
+// FlipVertical mirrors top-to-bottom.
+func (img *Image) FlipVertical() *Image {
+	if img.err != nil {
+		return img
+	}
+	img.nrgba = flipVerticalNRGBA(img.nrgba)
+	return img
+}
+
+// Flip mirrors according to direction.
+func (img *Image) Flip(dir Flip) *Image {
+	switch dir {
+	case FlipHorizontal:
+		return img.FlipHorizontal()
+	case FlipVertical:
+		return img.FlipVertical()
+	case FlipBoth:
+		return img.FlipHorizontal().FlipVertical()
+	default:
+		return img
+	}
+}
+
+// Sharpen sharpens the image (0..100).
+func (img *Image) Sharpen(amount int) *Image {
+	if img.err == nil {
+		sharpenNRGBA(img.nrgba, amount)
+	}
+	return img
+}
+
+// Contrast adjusts contrast (-100..100).
+func (img *Image) Contrast(amount int) *Image {
+	if img.err == nil {
+		contrastNRGBA(img.nrgba, amount)
+	}
+	return img
+}
+
+// Brightness adjusts brightness (-100..100).
+func (img *Image) Brightness(amount int) *Image {
+	if img.err == nil {
+		brightnessNRGBA(img.nrgba, amount)
+	}
+	return img
+}
+
+// Gamma applies gamma correction (0.1..10.0).
+func (img *Image) Gamma(value float64) *Image {
+	if img.err == nil {
+		gammaNRGBA(img.nrgba, value)
+	}
+	return img
+}
+
+// Saturation adjusts color saturation (-100..100).
+func (img *Image) Saturation(amount int) *Image {
+	if img.err == nil {
+		saturationNRGBA(img.nrgba, amount)
+	}
+	return img
+}
+
+// Blur applies Gaussian blur (0..100).
+func (img *Image) Blur(amount int) *Image {
+	if img.err == nil {
+		img.nrgba = blurNRGBA(img.nrgba, amount)
+	}
+	return img
+}
+
+// Grayscale converts to Rec.709 grayscale.
+func (img *Image) Grayscale() *Image {
+	if img.err == nil {
+		grayscaleNRGBA(img.nrgba)
+	}
+	return img
+}
+
+// Sepia applies a warm sepia tone.
+func (img *Image) Sepia() *Image {
+	if img.err == nil {
+		sepiaMixNRGBA(img.nrgba, 1.0)
+	}
+	return img
+}
+
+// Invert inverts RGB channels while preserving alpha.
+func (img *Image) Invert() *Image {
+	if img.err == nil {
+		invertNRGBA(img.nrgba)
+	}
+	return img
+}
+
+// Pixelate applies a mosaic block filter (1..100).
+func (img *Image) Pixelate(size int) *Image {
+	if img.err == nil {
+		pixelateNRGBA(img.nrgba, size)
+	}
+	return img
+}
+
+// Colorize shifts RGB channels by -100..100 each.
+func (img *Image) Colorize(red, green, blue int) *Image {
+	if img.err == nil {
+		colorizeNRGBA(img.nrgba, red, green, blue)
+	}
+	return img
+}
+
+// Filter applies a named Filter preset.
+func (img *Image) Filter(f Filter) *Image {
+	if img.err == nil {
+		applyFilterNRGBA(img.nrgba, f)
+	}
+	return img
+}
+
+// Place overlays another image (watermark/logo) at pos with (xOffset, yOffset) and opacity (0..100).
+func (img *Image) Place(overlay *Image, pos Position, xOffset, yOffset, opacity int) *Image {
+	if img.err != nil || overlay == nil || overlay.nrgba == nil {
+		return img
+	}
+	bw, bh := img.Width(), img.Height()
+	ow, oh := overlay.Width(), overlay.Height()
+	fx, fy := pos.Ratios()
+	baseX := int(math.Round(float64(bw-ow) * fx))
+	baseY := int(math.Round(float64(bh-oh) * fy))
+
+	dx, dy := xOffset, yOffset
+	switch pos.name {
+	case "right", "top-right", "bottom-right":
+		dx = -xOffset
+	}
+	switch pos.name {
+	case "bottom", "bottom-left", "bottom-right":
+		dy = -yOffset
+	}
+	blitAlpha(img.nrgba, overlay.nrgba, baseX+dx, baseY+dy, clampInt(opacity, 0, 100))
+	return img
+}
+
+// When conditionally runs fn when cond is true (Laravel Conditionable parity).
+func (img *Image) When(cond bool, fn func(*Image) *Image) *Image {
+	if img.err == nil && cond && fn != nil {
+		return fn(img)
+	}
+	return img
+}
+
+// Unless conditionally runs fn when cond is false (Laravel Conditionable parity).
+func (img *Image) Unless(cond bool, fn func(*Image) *Image) *Image {
+	return img.When(!cond, fn)
+}
+
+// Transform applies a custom Transformation hook.
+func (img *Image) Transform(t Transformation) *Image {
+	if img.err == nil && t != nil {
+		if err := t.Apply(img.nrgba); err != nil {
+			img.err = err
+		}
+	}
+	return img
+}
+
+// -----------------------------------------------------------------------------
+// Encoding, inspection & storage
+// -----------------------------------------------------------------------------
+
+func (img *Image) ToWebP() *Image { img.format = WebP; return img }
+func (img *Image) ToJPG() *Image  { img.format = JPEG; return img }
+func (img *Image) ToJPEG() *Image { img.format = JPEG; return img }
+func (img *Image) ToPNG() *Image  { img.format = PNG; return img }
+func (img *Image) ToGIF() *Image  { img.format = GIF; return img }
+func (img *Image) ToAVIF() *Image { img.format = AVIF; return img }
+func (img *Image) ToBMP() *Image  { img.format = BMP; return img }
+
+// Quality sets lossy encoding quality (clamped to 1..100).
+func (img *Image) Quality(q int) *Image {
+	img.quality = clampInt(q, 1, 100)
+	return img
+}
+
+// Optimize selects both output format and quality in one call.
+func (img *Image) Optimize(format Format, quality int) *Image {
+	img.format = format
+	img.quality = clampInt(quality, 1, 100)
+	return img
+}
+
+// Encode encodes the image into an explicit format and quality.
+func (img *Image) Encode(format Format, quality int) ([]byte, error) {
+	if img.err != nil {
+		return nil, img.err
+	}
+	if format == "" {
+		format = img.format
+	}
+	if format == "" {
+		format = JPEG
+	}
+	return img.driver.Encode(img.nrgba, format, quality)
+}
+
+// Bytes encodes using the currently configured format and quality.
+func (img *Image) Bytes() ([]byte, error) {
+	return img.Encode(img.format, img.quality)
+}
+
+// Base64 encodes the image as a Base64 string.
+func (img *Image) Base64() (string, error) {
+	b, err := img.Bytes()
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// DataURI encodes the image as a data:<mime>;base64,... URI.
+func (img *Image) DataURI() (string, error) {
+	b64, err := img.Base64()
+	if err != nil {
+		return "", err
+	}
+	return "data:" + img.format.MimeType() + ";base64," + b64, nil
+}
+
+// Save encodes and writes the image to a local path (infers format from path extension when valid).
+func (img *Image) Save(filePath string) error {
+	format := img.format
+	if f, ok := FormatFromPath(filePath); ok {
+		format = f
+	}
+	data, err := img.Encode(format, img.quality)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filePath, data, 0o644)
+}
+
+// Store encodes and stores the image on disk with a content-hashed filename, returning its path.
+func (img *Image) Store(ctx context.Context, disk *storage.Disk, dir string) (string, error) {
+	data, err := img.Bytes()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	name := hex.EncodeToString(sum[:16]) + "." + img.format.Extension()
+	target := joinStoragePath(dir, name)
+	if err := disk.Put(ctx, target, data); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// StoreAs encodes and stores the image on disk under an explicit filename, returning its path.
+func (img *Image) StoreAs(ctx context.Context, disk *storage.Disk, dir, name string) (string, error) {
+	format := img.format
+	if f, ok := FormatFromPath(name); ok {
+		format = f
+	}
+	data, err := img.Encode(format, img.quality)
+	if err != nil {
+		return "", err
+	}
+	target := joinStoragePath(dir, name)
+	if err := disk.Put(ctx, target, data); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// StorePublicly stores the image on the application's "public" disk (or disk if non-nil).
+func (img *Image) StorePublicly(ctx context.Context, disk *storage.Disk, dir string) (string, error) {
+	if disk == nil {
+		disk = storage.From(ctx).Disk("public")
+	}
+	return img.Store(ctx, disk, dir)
+}
+
+// StorePubliclyAs stores the image under name on the application's "public" disk (or disk if non-nil).
+func (img *Image) StorePubliclyAs(ctx context.Context, disk *storage.Disk, dir, name string) (string, error) {
+	if disk == nil {
+		disk = storage.From(ctx).Disk("public")
+	}
+	return img.StoreAs(ctx, disk, dir, name)
+}
+
+// Response encodes the image into a Laravel Go *web.Response with Content-Type, ETag, and nosniff.
+func (img *Image) Response() *web.Response {
+	data, err := img.Bytes()
+	if err != nil {
+		return web.Fail(err)
+	}
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	h := make(http.Header)
+	h.Set("Content-Type", img.format.MimeType())
+	h.Set("ETag", etag)
+	h.Set("X-Content-Type-Options", "nosniff")
+	return &web.Response{
+		Status: http.StatusOK,
+		Header: h,
+		Body:   data,
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Pixel helpers
+// -----------------------------------------------------------------------------
+
+func scaledSize(srcW, srcH, maxW, maxH int, allowUpscale bool) (int, int) {
+	var ratio float64
+	switch {
+	case maxW > 0 && maxH > 0:
+		ratio = math.Min(float64(maxW)/float64(srcW), float64(maxH)/float64(srcH))
+	case maxW > 0:
+		ratio = float64(maxW) / float64(srcW)
+	case maxH > 0:
+		ratio = float64(maxH) / float64(srcH)
+	default:
+		return srcW, srcH
+	}
+	if !allowUpscale && ratio > 1.0 {
+		ratio = 1.0
+	}
+	return max(1, int(math.Round(float64(srcW)*ratio))), max(1, int(math.Round(float64(srcH)*ratio)))
+}
+
+func resizeNRGBA(src *stdimage.NRGBA, dstW, dstH int) *stdimage.NRGBA {
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dstW, dstH))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	return dst
+}
+
+func cropNRGBA(src *stdimage.NRGBA, w, h, x, y int) *stdimage.NRGBA {
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	for dy := range h {
+		srcOff := (y+dy)*src.Stride + x*4
+		dstOff := dy * dst.Stride
+		copy(dst.Pix[dstOff:dstOff+w*4], src.Pix[srcOff:srcOff+w*4])
+	}
+	return dst
+}
+
+func fillNRGBA(img *stdimage.NRGBA, c Color) {
+	px := [4]uint8{c.R, c.G, c.B, c.A}
+	for i := 0; i < len(img.Pix); i += 4 {
+		copy(img.Pix[i:i+4], px[:])
+	}
+}
+
+func blitAlpha(base, overlay *stdimage.NRGBA, ox, oy, opacity int) {
+	bw, bh := base.Bounds().Dx(), base.Bounds().Dy()
+	ow, oh := overlay.Bounds().Dx(), overlay.Bounds().Dy()
+	op := float64(opacity) / 100.0
+	if op <= 0 {
+		return
+	}
+	for y := range oh {
+		dy := oy + y
+		if dy < 0 || dy >= bh {
+			continue
+		}
+		oRow := overlay.Pix[y*overlay.Stride:]
+		bRow := base.Pix[dy*base.Stride:]
+		for x := range ow {
+			dx := ox + x
+			if dx < 0 || dx >= bw {
+				continue
+			}
+			so := x * 4
+			alpha := (float64(oRow[so+3]) / 255.0) * op
+			if alpha <= 0 {
+				continue
+			}
+			bo := dx * 4
+			dstA := float64(bRow[bo+3]) / 255.0
+			outA := alpha + dstA*(1.0-alpha)
+			if outA <= 0 {
+				bRow[bo], bRow[bo+1], bRow[bo+2], bRow[bo+3] = 0, 0, 0, 0
+				continue
+			}
+			for c := range 3 {
+				s := float64(oRow[so+c])
+				d := float64(bRow[bo+c])
+				bRow[bo+c] = clampByte((s*alpha + d*dstA*(1.0-alpha)) / outA)
+			}
+			bRow[bo+3] = clampByte(outA * 255.0)
+		}
+	}
+}
+
+func flipHorizontalNRGBA(src *stdimage.NRGBA) *stdimage.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		sRow := src.Pix[y*src.Stride:]
+		dRow := dst.Pix[y*dst.Stride:]
+		for x := range w {
+			copy(dRow[(w-1-x)*4:(w-x)*4], sRow[x*4:x*4+4])
+		}
+	}
+	return dst
+}
+
+func flipVerticalNRGBA(src *stdimage.NRGBA) *stdimage.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		copy(dst.Pix[(h-1-y)*dst.Stride:(h-1-y)*dst.Stride+w*4], src.Pix[y*src.Stride:y*src.Stride+w*4])
+	}
+	return dst
+}
+
+func rotate90NRGBA(src *stdimage.NRGBA) *stdimage.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, h, w))
+	for y := range h {
+		for x := range w {
+			so := y*src.Stride + x*4
+			do := x*dst.Stride + (h-1-y)*4
+			copy(dst.Pix[do:do+4], src.Pix[so:so+4])
+		}
+	}
+	return dst
+}
+
+func rotate180NRGBA(src *stdimage.NRGBA) *stdimage.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			so := y*src.Stride + x*4
+			do := (h-1-y)*dst.Stride + (w-1-x)*4
+			copy(dst.Pix[do:do+4], src.Pix[so:so+4])
+		}
+	}
+	return dst
+}
+
+func rotate270NRGBA(src *stdimage.NRGBA) *stdimage.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, h, w))
+	for y := range h {
+		for x := range w {
+			so := y*src.Stride + x*4
+			do := (w-1-x)*dst.Stride + y*4
+			copy(dst.Pix[do:do+4], src.Pix[so:so+4])
+		}
+	}
+	return dst
+}
+
+func rotateArbitraryNRGBA(src *stdimage.NRGBA, degrees float64, bg Color) *stdimage.NRGBA {
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	rad := degrees * math.Pi / 180.0
+	cos, sin := math.Cos(rad), math.Sin(rad)
+
+	newW := max(1, int(math.Ceil(float64(sw)*math.Abs(cos)+float64(sh)*math.Abs(sin))))
+	newH := max(1, int(math.Ceil(float64(sw)*math.Abs(sin)+float64(sh)*math.Abs(cos))))
+
+	scx, scy := float64(sw-1)/2.0, float64(sh-1)/2.0
+	dcx, dcy := float64(newW-1)/2.0, float64(newH-1)/2.0
+
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, newW, newH))
+	fillNRGBA(dst, bg)
+
+	for dy := range newH {
+		ry := float64(dy) - dcy
+		for dx := range newW {
+			rx := float64(dx) - dcx
+			sx := rx*cos + ry*sin + scx
+			sy := -rx*sin + ry*cos + scy
+			if sx >= 0 && sy >= 0 && sx <= float64(sw-1) && sy <= float64(sh-1) {
+				dst.SetNRGBA(dx, dy, sampleBilinear(src, sx, sy))
+			}
+		}
+	}
+	return dst
+}
+
+func sampleBilinear(src *stdimage.NRGBA, x, y float64) color.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	x0 := clampInt(int(math.Floor(x)), 0, w-1)
+	y0 := clampInt(int(math.Floor(y)), 0, h-1)
+	x1 := min(x0+1, w-1)
+	y1 := min(y0+1, h-1)
+	tx, ty := x-float64(x0), y-float64(y0)
+
+	p00 := src.NRGBAAt(x0, y0)
+	p10 := src.NRGBAAt(x1, y0)
+	p01 := src.NRGBAAt(x0, y1)
+	p11 := src.NRGBAAt(x1, y1)
+
+	interp := func(a, b, c, d uint8) uint8 {
+		top := float64(a)*(1-tx) + float64(b)*tx
+		bot := float64(c)*(1-tx) + float64(d)*tx
+		return clampByte(top*(1-ty) + bot*ty)
+	}
+	return color.NRGBA{
+		R: interp(p00.R, p10.R, p01.R, p11.R),
+		G: interp(p00.G, p10.G, p01.G, p11.G),
+		B: interp(p00.B, p10.B, p01.B, p11.B),
+		A: interp(p00.A, p10.A, p01.A, p11.A),
+	}
+}
+
+func joinStoragePath(dir, name string) string {
+	dir = strings.Trim(dir, "/")
+	name = strings.TrimLeft(name, "/")
+	if dir == "" {
+		return name
+	}
+	return path.Join(dir, name)
+}

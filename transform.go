@@ -1,0 +1,662 @@
+package image
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Fit describes how a dynamic Transform fits an image into requested dimensions.
+type Fit string
+
+const (
+	FitScaleDown Fit = "scale-down"
+	FitScale     Fit = "scale"
+	FitCover     Fit = "cover"
+	FitContain   Fit = "contain"
+	FitResize    Fit = "resize"
+)
+
+// ParseFit parses a fit mode string.
+func ParseFit(s string) (Fit, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "scale-down":
+		return FitScaleDown, nil
+	case "scale":
+		return FitScale, nil
+	case "cover":
+		return FitCover, nil
+	case "contain":
+		return FitContain, nil
+	case "resize":
+		return FitResize, nil
+	default:
+		return "", newInvalidParamError(fmt.Sprintf("fit must be resize, scale, scale-down, cover, or contain, not %q", s))
+	}
+}
+
+// Transform describes an on-the-fly dynamic image transformation using the canonical URL spec
+// shared byte-for-byte with solutionforest/laravel-image-rust.
+type Transform struct {
+	width           int
+	height          int
+	dpr             int
+	fit             Fit
+	position        Position
+	crop            *CropRect
+	background      *Background
+	rotate          int
+	flip            Flip
+	sharpen         int
+	contrast        int
+	brightness      int
+	gammaHundredths int // 10..1000; 0 or 100 means identity
+	saturation      int
+	blur            int
+	pixelate        int
+	filters         []Filter
+	format          OutputFormat
+	quality         int
+}
+
+// NewTransform creates an identity Transform.
+func NewTransform() Transform {
+	return Transform{fit: FitScaleDown, position: Center}
+}
+
+func (t Transform) Width(w int) Transform {
+	if w > 0 {
+		t.width = w
+	} else {
+		t.width = 0
+	}
+	return t
+}
+
+func (t Transform) Height(h int) Transform {
+	if h > 0 {
+		t.height = h
+	} else {
+		t.height = 0
+	}
+	return t
+}
+
+func (t Transform) DPR(dpr int) Transform {
+	if dpr > 1 {
+		t.dpr = dpr
+	} else {
+		t.dpr = 0
+	}
+	return t
+}
+
+func (t Transform) Fit(fit Fit) Transform {
+	t.fit = fit
+	return t
+}
+
+func (t Transform) Position(pos Position) Transform {
+	t.position = pos
+	return t
+}
+
+func (t Transform) Crop(w, h, x, y int) Transform {
+	r := CropRect{Width: w, Height: h, X: x, Y: y}
+	t.crop = &r
+	return t
+}
+
+func (t Transform) Background(bg Background) Transform {
+	cp := bg
+	t.background = &cp
+	return t
+}
+
+func (t Transform) Rotate(degrees int) Transform {
+	t.rotate = ((degrees % 360) + 360) % 360
+	return t
+}
+
+func (t Transform) Flip(f Flip) Transform {
+	t.flip = f
+	return t
+}
+
+func (t Transform) Sharpen(amount int) Transform {
+	t.sharpen = max(0, amount)
+	return t
+}
+
+func (t Transform) Contrast(amount int) Transform {
+	t.contrast = amount
+	return t
+}
+
+func (t Transform) Brightness(amount int) Transform {
+	t.brightness = amount
+	return t
+}
+
+func (t Transform) Gamma(value float64) Transform {
+	h := int(math.Round(value * 100.0))
+	if h == 100 || h <= 0 {
+		t.gammaHundredths = 0
+	} else {
+		t.gammaHundredths = h
+	}
+	return t
+}
+
+func (t Transform) Saturation(amount int) Transform {
+	t.saturation = amount
+	return t
+}
+
+func (t Transform) Blur(amount int) Transform {
+	t.blur = max(0, amount)
+	return t
+}
+
+func (t Transform) Pixelate(size int) Transform {
+	t.pixelate = max(0, size)
+	return t
+}
+
+func (t Transform) Filter(f Filter) Transform {
+	if !slices.Contains(t.filters, f) {
+		t.filters = append(slices.Clone(t.filters), f)
+	}
+	return t
+}
+
+func (t Transform) Format(f Format) Transform {
+	t.format = OutputFormat(f)
+	return t
+}
+
+func (t Transform) AutoFormat() Transform {
+	t.format = FormatAuto
+	return t
+}
+
+func (t Transform) Quality(q int) Transform {
+	t.quality = q
+	return t
+}
+
+// OutputFormat returns the configured URL fm= setting, if any.
+func (t Transform) OutputFormat() OutputFormat { return t.format }
+
+// OutputQuality returns the configured URL q= setting (0 if unset).
+func (t Transform) OutputQuality() int { return t.quality }
+
+// Query serializes t in canonical parameter order, omitting default values.
+func (t Transform) Query() string {
+	var b strings.Builder
+	push := func(k, v string) {
+		if b.Len() > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(v)
+	}
+
+	if t.width > 0 {
+		push("w", strconv.Itoa(t.width))
+	}
+	if t.height > 0 {
+		push("h", strconv.Itoa(t.height))
+	}
+	if t.dpr > 1 {
+		push("dpr", strconv.Itoa(t.dpr))
+	}
+	if t.fit != "" && t.fit != FitScaleDown {
+		push("fit", string(t.fit))
+	}
+	if !t.position.IsCenter() {
+		push("pos", t.position.String())
+	}
+	if t.crop != nil {
+		push("crop", t.crop.String())
+	}
+	if t.background != nil {
+		push("bg", t.background.String())
+	}
+	if t.rotate != 0 {
+		push("rot", strconv.Itoa(t.rotate))
+	}
+	if t.flip != "" {
+		push("flip", string(t.flip))
+	}
+	if t.sharpen > 0 {
+		push("sharpen", strconv.Itoa(t.sharpen))
+	}
+	if t.contrast != 0 {
+		push("contrast", strconv.Itoa(t.contrast))
+	}
+	if t.brightness != 0 {
+		push("brightness", strconv.Itoa(t.brightness))
+	}
+	if t.gammaHundredths > 0 && t.gammaHundredths != 100 {
+		push("gamma", formatHundredths(t.gammaHundredths))
+	}
+	if t.saturation != 0 {
+		push("saturation", strconv.Itoa(t.saturation))
+	}
+	if t.blur > 0 {
+		push("blur", strconv.Itoa(t.blur))
+	}
+	if t.pixelate > 0 {
+		push("pixelate", strconv.Itoa(t.pixelate))
+	}
+	if len(t.filters) > 0 {
+		names := make([]string, len(t.filters))
+		for i, f := range t.filters {
+			names[i] = string(f)
+		}
+		push("filter", strings.Join(names, ","))
+	}
+	if t.format != "" {
+		push("fm", string(t.format))
+	}
+	if t.quality > 0 {
+		push("q", strconv.Itoa(t.quality))
+	}
+
+	return b.String()
+}
+
+// ParseTransform parses a raw query string into a Transform and optional signature ("s").
+// Unknown, duplicate, malformed, or out-of-range parameters return ErrInvalidParameter.
+func ParseTransform(rawQuery string) (Transform, string, error) {
+	t := NewTransform()
+	var sig string
+	if rawQuery == "" {
+		return t, "", nil
+	}
+	seen := make(map[string]struct{})
+
+	for pair := range strings.SplitSeq(rawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		rawKey, rawVal, ok := strings.Cut(pair, "=")
+		if !ok {
+			return Transform{}, "", newInvalidParamError(fmt.Sprintf("parameter %q is missing =value", pair))
+		}
+		key := strings.TrimSpace(rawKey)
+		val, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			return Transform{}, "", newInvalidParamError(fmt.Sprintf("invalid encoding for %q", key))
+		}
+		if _, dup := seen[key]; dup {
+			return Transform{}, "", newInvalidParamError(fmt.Sprintf("duplicate parameter %q", key))
+		}
+		seen[key] = struct{}{}
+
+		switch key {
+		case "w":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v <= 0 {
+				return Transform{}, "", newInvalidParamError("w must be a positive integer")
+			}
+			t.width = v
+		case "h":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v <= 0 {
+				return Transform{}, "", newInvalidParamError("h must be a positive integer")
+			}
+			t.height = v
+		case "dpr":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < 1 || v > 4 {
+				return Transform{}, "", newInvalidParamError("dpr must be between 1 and 4")
+			}
+			if v > 1 {
+				t.dpr = v
+			}
+		case "fit":
+			f, err := ParseFit(val)
+			if err != nil {
+				return Transform{}, "", err
+			}
+			t.fit = f
+		case "pos":
+			p, err := ParsePosition(val)
+			if err != nil {
+				return Transform{}, "", err
+			}
+			t.position = p
+		case "crop":
+			r, err := ParseCropRect(val)
+			if err != nil {
+				return Transform{}, "", err
+			}
+			t.crop = &r
+		case "bg":
+			bg, err := ParseBackground(val)
+			if err != nil {
+				return Transform{}, "", err
+			}
+			t.background = &bg
+		case "rot":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < -359 || v > 359 {
+				return Transform{}, "", newInvalidParamError("rot must be between -359 and 359")
+			}
+			t.rotate = ((v % 360) + 360) % 360
+		case "flip":
+			f, err := ParseFlip(val)
+			if err != nil {
+				return Transform{}, "", err
+			}
+			t.flip = f
+		case "sharpen":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < 1 || v > 100 {
+				return Transform{}, "", newInvalidParamError("sharpen must be between 1 and 100")
+			}
+			t.sharpen = v
+		case "contrast":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < -100 || v > 100 {
+				return Transform{}, "", newInvalidParamError("contrast must be between -100 and 100")
+			}
+			t.contrast = v
+		case "brightness":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < -100 || v > 100 {
+				return Transform{}, "", newInvalidParamError("brightness must be between -100 and 100")
+			}
+			t.brightness = v
+		case "gamma":
+			g, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+			if err != nil || math.IsNaN(g) || math.IsInf(g, 0) || g < 0.1 || g > 10.0 {
+				return Transform{}, "", newInvalidParamError("gamma must be between 0.1 and 10.0")
+			}
+			h := int(math.Round(g * 100.0))
+			if h != 100 {
+				t.gammaHundredths = h
+			}
+		case "saturation":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < -100 || v > 100 {
+				return Transform{}, "", newInvalidParamError("saturation must be between -100 and 100")
+			}
+			t.saturation = v
+		case "blur":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < 1 || v > 100 {
+				return Transform{}, "", newInvalidParamError("blur must be between 1 and 100")
+			}
+			t.blur = v
+		case "pixelate":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < 1 || v > 100 {
+				return Transform{}, "", newInvalidParamError("pixelate must be between 1 and 100")
+			}
+			t.pixelate = v
+		case "filter":
+			for part := range strings.SplitSeq(val, ",") {
+				if strings.TrimSpace(part) == "" {
+					return Transform{}, "", newInvalidParamError("filter list contains an empty entry")
+				}
+				f, err := ParseFilter(part)
+				if err != nil {
+					return Transform{}, "", err
+				}
+				if !slices.Contains(t.filters, f) {
+					t.filters = append(t.filters, f)
+				}
+			}
+		case "fm":
+			fm, err := ParseOutputFormat(val)
+			if err != nil {
+				return Transform{}, "", err
+			}
+			t.format = fm
+		case "q":
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v < 1 || v > 100 {
+				return Transform{}, "", newInvalidParamError("q must be between 1 and 100")
+			}
+			t.quality = v
+		case "s":
+			sig = val
+		default:
+			return Transform{}, "", newInvalidParamError(fmt.Sprintf("unknown image parameter %q", key))
+		}
+	}
+
+	return t, sig, nil
+}
+
+// Validate checks dimension, DPR, quality, and pixel guardrails against cfg.
+func (t Transform) Validate(cfg Config) error {
+	dpr := max(1, t.dpr)
+	if dpr > 4 {
+		return newInvalidParamError("dpr must be between 1 and 4")
+	}
+	effW := t.width * dpr
+	effH := t.height * dpr
+	if effW > cfg.MaxDimension {
+		return newInvalidParamError(fmt.Sprintf("effective width %d exceeds IMAGE_MAX_DIMENSION (%d)", effW, cfg.MaxDimension))
+	}
+	if effH > cfg.MaxDimension {
+		return newInvalidParamError(fmt.Sprintf("effective height %d exceeds IMAGE_MAX_DIMENSION (%d)", effH, cfg.MaxDimension))
+	}
+	if effW > 0 && effH > 0 && uint64(effW)*uint64(effH) > cfg.MaxPixels {
+		return newTooLargeError(effW, effH, cfg.MaxPixels)
+	}
+	if t.quality != 0 && (t.quality < 1 || t.quality > 100) {
+		return newInvalidParamError("q must be between 1 and 100")
+	}
+	return nil
+}
+
+// ResolveFormat resolves the concrete output Format using Accept negotiation, defaultFormat,
+// source path extension, or JPEG.
+func (t Transform) ResolveFormat(sourcePath, accept string, defaultFormat Format) Format {
+	fallback := defaultFormat
+	if fallback == "" {
+		if inferred, ok := FormatFromPath(sourcePath); ok {
+			fallback = inferred
+		} else {
+			fallback = JPEG
+		}
+	}
+	if t.format == "" {
+		return fallback
+	}
+	return t.format.Resolve(accept, fallback)
+}
+
+// ApplyWithLimit executes the full Transform pipeline on img, enforcing maxPixels.
+func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) {
+	if img.err != nil {
+		return nil, img.err
+	}
+	bg := BackgroundColor(Transparent)
+	if t.background != nil {
+		bg = *t.background
+	}
+
+	// 1. Explicit pre-resize crop
+	if t.crop != nil {
+		img.Crop(t.crop.Width, t.crop.Height, t.crop.X, t.crop.Y)
+	}
+	// 2. Rotate & flip
+	if t.rotate != 0 {
+		img.Rotate(t.rotate, bg)
+	}
+	if t.flip != "" {
+		img.Flip(t.flip)
+	}
+
+	// 3. Resize / Fit (with DPR)
+	dpr := max(1, t.dpr)
+	targetW := t.width * dpr
+	targetH := t.height * dpr
+	if targetW > 0 || targetH > 0 {
+		outW, outH := t.outputDimensions(img.Width(), img.Height(), targetW, targetH)
+		if maxPixels > 0 && uint64(outW)*uint64(outH) > maxPixels {
+			return nil, newTooLargeError(outW, outH, maxPixels)
+		}
+		fit := t.fit
+		if fit == "" {
+			fit = FitScaleDown
+		}
+		switch fit {
+		case FitResize:
+			img.Resize(outW, outH)
+		case FitScale:
+			img.Scale(targetW, targetH)
+		case FitScaleDown:
+			img.ScaleDown(targetW, targetH)
+		case FitCover:
+			img.CoverAt(outW, outH, t.position)
+		case FitContain:
+			img.ContainAt(outW, outH, t.position, bg)
+		}
+	}
+
+	// 4. Adjustments & Filters
+	if t.brightness != 0 {
+		img.Brightness(t.brightness)
+	}
+	if t.contrast != 0 {
+		img.Contrast(t.contrast)
+	}
+	if t.gammaHundredths > 0 && t.gammaHundredths != 100 {
+		img.Gamma(float64(t.gammaHundredths) / 100.0)
+	}
+	if t.saturation != 0 {
+		img.Saturation(t.saturation)
+	}
+	if t.blur > 0 {
+		img.Blur(t.blur)
+	}
+	if t.sharpen > 0 {
+		img.Sharpen(t.sharpen)
+	}
+	if t.pixelate > 0 {
+		img.Pixelate(t.pixelate)
+	}
+	for _, f := range t.filters {
+		img.Filter(f)
+	}
+
+	if img.err != nil {
+		return nil, img.err
+	}
+	return img, nil
+}
+
+// Apply runs the transformation pipeline without changing pixel limits.
+func (t Transform) Apply(img *Image) (*Image, error) {
+	return t.ApplyWithLimit(img, 0)
+}
+
+func (t Transform) outputDimensions(srcW, srcH, targetW, targetH int) (int, int) {
+	fit := t.fit
+	if fit == "" {
+		fit = FitScaleDown
+	}
+	switch fit {
+	case FitResize, FitCover, FitContain:
+		sw, sh := scaledSize(srcW, srcH, targetW, targetH, true)
+		if targetW == 0 {
+			targetW = sw
+		}
+		if targetH == 0 {
+			targetH = sh
+		}
+		return targetW, targetH
+	case FitScale:
+		return scaledSize(srcW, srcH, targetW, targetH, true)
+	default:
+		return scaledSize(srcW, srcH, targetW, targetH, false)
+	}
+}
+
+// NormalizePath strips leading slashes and rejects empty, ".", "..", or backslash segments.
+func NormalizePath(rawPath string) (string, error) {
+	trimmed := strings.TrimLeft(rawPath, "/")
+	if trimmed == "" || strings.ContainsRune(trimmed, '\\') {
+		return "", newInvalidParamError(fmt.Sprintf("invalid image path %q", rawPath))
+	}
+	for part := range strings.SplitSeq(trimmed, "/") {
+		if part == "" || part == "." || part == ".." {
+			return "", newInvalidParamError(fmt.Sprintf("invalid image path %q", rawPath))
+		}
+	}
+	return trimmed, nil
+}
+
+// Sign computes the canonical 32-char lowercase hex HMAC-SHA256 signature for (path, transform).
+func Sign(key, rawPath string, t Transform) string {
+	norm := strings.TrimLeft(rawPath, "/")
+	q := t.Query()
+	mac := hmac.New(sha256.New, []byte(key))
+	_, _ = mac.Write([]byte(norm))
+	if q != "" {
+		_, _ = mac.Write([]byte("?"))
+		_, _ = mac.Write([]byte(q))
+	}
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+// Verify verifies signature in constant time against (key, rawPath, t).
+func Verify(key, rawPath string, t Transform, signature string) bool {
+	if len(signature) != 32 {
+		return false
+	}
+	provided, err := hex.DecodeString(signature)
+	if err != nil || len(provided) != 16 {
+		return false
+	}
+	norm := strings.TrimLeft(rawPath, "/")
+	q := t.Query()
+	mac := hmac.New(sha256.New, []byte(key))
+	_, _ = mac.Write([]byte(norm))
+	if q != "" {
+		_, _ = mac.Write([]byte("?"))
+		_, _ = mac.Write([]byte(q))
+	}
+	expected := mac.Sum(nil)[:16]
+	return hmac.Equal(expected, provided)
+}
+
+// SignedURL constructs a complete signed URL path (e.g. /img/photos/hero.jpg?w=800&s=...).
+func SignedURL(routePrefix, key, rawPath string, t Transform) (string, error) {
+	norm, err := NormalizePath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	prefix := strings.TrimRight(routePrefix, "/")
+	q := t.Query()
+	sig := Sign(key, norm, t)
+	if q == "" {
+		return fmt.Sprintf("%s/%s?s=%s", prefix, norm, sig), nil
+	}
+	return fmt.Sprintf("%s/%s?%s&s=%s", prefix, norm, q, sig), nil
+}
+
+func formatHundredths(v int) string {
+	if v%100 == 0 {
+		return strconv.Itoa(v / 100)
+	}
+	if v%10 == 0 {
+		return fmt.Sprintf("%d.%d", v/100, (v%100)/10)
+	}
+	return fmt.Sprintf("%d.%02d", v/100, v%100)
+}
