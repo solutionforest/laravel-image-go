@@ -78,6 +78,15 @@ func (c *lruCache) put(key string, data []byte) {
 	}
 }
 
+// clear drops every cached derivative.
+func (c *lruCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	c.items = make(map[string]*list.Element)
+	c.size = 0
+}
+
 type metaEntry struct {
 	size     int64
 	modified int64
@@ -113,4 +122,11 @@ func (c *metaCache) put(key string, size, modified int64) {
 		c.m = make(map[string]metaEntry)
 	}
 	c.m[key] = metaEntry{size: size, modified: modified, expires: time.Now().Add(c.ttl)}
+}
+
+// clear drops every cached metadata entry.
+func (c *metaCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m = make(map[string]metaEntry)
 }

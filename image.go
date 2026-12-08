@@ -885,33 +885,40 @@ func resizeNRGBA(src *stdimage.NRGBA, dstW, dstH int) *stdimage.NRGBA {
 	return dst
 }
 
-// boxReduceNRGBA area-averages src by an integer factor `f`, truncating any remainder.
+// boxReduceNRGBA area-averages src by an integer factor `f`, truncating any remainder. Colour
+// channels are alpha-weighted (premultiplied) so fully transparent pixels, whose RGB is
+// arbitrary, do not bleed into visible edges.
 func boxReduceNRGBA(src *stdimage.NRGBA, f int) *stdimage.NRGBA {
 	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
 	dw, dh := sw/f, sh/f
 	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dw, dh))
-	area := uint32(f * f)
+	area := uint64(f * f)
 	parallelRows(dh, func(y0, y1 int) {
 		for dy := y0; dy < y1; dy++ {
 			baseY := dy * f
 			for dx := range dw {
 				baseX := dx * f
-				var rs, gs, bs, as uint32
+				var rs, gs, bs, as uint64
 				for yy := range f {
 					row := (baseY+yy)*src.Stride + baseX*4
 					for xx := range f {
 						o := row + xx*4
-						rs += uint32(src.Pix[o])
-						gs += uint32(src.Pix[o+1])
-						bs += uint32(src.Pix[o+2])
-						as += uint32(src.Pix[o+3])
+						a := uint64(src.Pix[o+3])
+						rs += uint64(src.Pix[o]) * a
+						gs += uint64(src.Pix[o+1]) * a
+						bs += uint64(src.Pix[o+2]) * a
+						as += a
 					}
 				}
 				do := dy*dst.Stride + dx*4
-				dst.Pix[do] = uint8(rs / area)
-				dst.Pix[do+1] = uint8(gs / area)
-				dst.Pix[do+2] = uint8(bs / area)
-				dst.Pix[do+3] = uint8(as / area)
+				if as == 0 {
+					dst.Pix[do], dst.Pix[do+1], dst.Pix[do+2], dst.Pix[do+3] = 0, 0, 0, 0
+					continue
+				}
+				dst.Pix[do] = uint8((rs + as/2) / as)
+				dst.Pix[do+1] = uint8((gs + as/2) / as)
+				dst.Pix[do+2] = uint8((bs + as/2) / as)
+				dst.Pix[do+3] = uint8((as + area/2) / area)
 			}
 		}
 	})

@@ -357,7 +357,15 @@ func (m *Manager) ClearCache(ctx context.Context, sourcePath string) error {
 		dir = root + "/" + norm
 	}
 	disk := m.resolveDisk(ctx, m.cfg.CacheDisk)
-	return disk.DeleteDirectory(ctx, dir)
+	if err := disk.DeleteDirectory(ctx, dir); err != nil {
+		return err
+	}
+	// Drop warm in-memory derivatives too, so a cleared cache is really regenerated.
+	if mem, meta := m.memCache(); mem != nil {
+		mem.clear()
+		meta.clear()
+	}
+	return nil
 }
 
 // Show is the Laravel Go handler serving signed dynamic transforms at GET /img/{path...}.

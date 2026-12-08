@@ -701,8 +701,12 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 	// Right-angle rotations commute with resizing (the output geometry is unchanged when the
 	// target width/height are swapped for 90/270), so they run after the resize on the much
 	// smaller image. Arbitrary angles expand the canvas, so they stay before the resize.
-	rightAngle := t.rotate == 0 || t.rotate == 90 || t.rotate == 180 || t.rotate == 270
-	swapDims := t.rotate == 90 || t.rotate == 270
+	//
+	// Only safe when the crop/padding anchor is centred: `pos=top` (or a focal point) is expressed
+	// in the rotated/flipped frame, so with a non-centre anchor the rotation and flip must happen
+	// first or cover/contain would keep the wrong edge.
+	rightAngle := t.position.IsCenter() && (t.rotate == 0 || t.rotate == 90 || t.rotate == 180 || t.rotate == 270)
+	swapDims := rightAngle && (t.rotate == 90 || t.rotate == 270)
 
 	// 1. Explicit pre-resize crop
 	if t.crop != nil {

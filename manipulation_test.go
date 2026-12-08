@@ -686,3 +686,61 @@ func TestCustomTransformationDriverAndTransformValidation(t *testing.T) {
 		}
 	}
 }
+
+// splitRedBlue returns a 40x20 image whose left half is red and right half is blue.
+func splitRedBlue() *image.Image {
+	img := image.NewCanvasWithColor(40, 20, image.RGB(0, 0, 255))
+	px := img.NRGBA()
+	for y := range 20 {
+		for x := range 20 {
+			o := y*px.Stride + x*4
+			px.Pix[o], px.Pix[o+1], px.Pix[o+2], px.Pix[o+3] = 255, 0, 0, 255
+		}
+	}
+	return img
+}
+
+func TestRotateAndFlipWithAnchorMatchRotateFirstReference(t *testing.T) {
+	t.Parallel()
+	bg := image.BackgroundColor(image.Transparent)
+
+	// `pos` is expressed in the rotated frame: rot=90&pos=top keeps the original left (red) half.
+	got, err := image.NewTransform().Width(10).Height(10).Fit(image.FitCover).Position(image.Top).Rotate(90).Apply(splitRedBlue())
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	want := splitRedBlue().Rotate(90, bg).CoverAt(10, 10, image.Top)
+	if !bytes.Equal(got.NRGBA().Pix, want.NRGBA().Pix) {
+		t.Fatal("rot=90&pos=top differs from rotate-then-cover reference")
+	}
+
+	// flip=h&pos=left keeps the left edge of the flipped image (the original blue half).
+	gotFlip, err := image.NewTransform().Width(10).Height(20).Fit(image.FitCover).Position(image.Left).Flip(image.FlipHorizontal).Apply(splitRedBlue())
+	if err != nil {
+		t.Fatalf("Apply flip: %v", err)
+	}
+	wantFlip := splitRedBlue().Flip(image.FlipHorizontal).CoverAt(10, 20, image.Left)
+	if !bytes.Equal(gotFlip.NRGBA().Pix, wantFlip.NRGBA().Pix) {
+		t.Fatal("flip=h&pos=left differs from flip-then-cover reference")
+	}
+	if c := gotFlip.NRGBA().NRGBAAt(5, 10); c.B != 255 || c.R != 0 {
+		t.Fatalf("flip=h&pos=left kept %v, want blue", c)
+	}
+}
+
+func TestShrinkOnLoadDoesNotBleedTransparentColour(t *testing.T) {
+	t.Parallel()
+	// 2x2: two fully transparent pixels whose (ignored) RGB is red, two opaque white pixels.
+	img := image.NewCanvasWithColor(2, 2, image.RGB(255, 255, 255))
+	px := img.NRGBA()
+	for _, o := range []int{0, 4} {
+		px.Pix[o], px.Pix[o+1], px.Pix[o+2], px.Pix[o+3] = 255, 0, 0, 0
+	}
+	c := img.Resize(1, 1).NRGBA().NRGBAAt(0, 0)
+	if c.R != 255 || c.G != 255 || c.B != 255 {
+		t.Fatalf("transparent red bled into the visible colour: %v", c)
+	}
+	if c.A < 126 || c.A > 129 {
+		t.Fatalf("alpha = %d, want ~128", c.A)
+	}
+}

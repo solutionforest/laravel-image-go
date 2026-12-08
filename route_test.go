@@ -575,9 +575,10 @@ func TestMemoryCacheServesWarmDerivative(t *testing.T) {
 	}
 	body1 := rec1.Body.Bytes()
 
-	// Delete every cached derivative on disk; the warm in-memory entry must still serve.
-	if clearErr := image.From(ctx).ClearCache(ctx, ""); clearErr != nil {
-		t.Fatalf("ClearCache: %v", clearErr)
+	// Delete every cached derivative on disk behind the Manager's back; the warm in-memory entry
+	// must still serve.
+	if delErr := storage.From(ctx).DeleteDirectory(ctx, ".image-cache"); delErr != nil {
+		t.Fatalf("delete cache dir: %v", delErr)
 	}
 
 	rec2 := httptest.NewRecorder()
@@ -587,5 +588,20 @@ func TestMemoryCacheServesWarmDerivative(t *testing.T) {
 	}
 	if !bytes.Equal(body1, rec2.Body.Bytes()) {
 		t.Fatal("warm response differs from cold response")
+	}
+
+	// ClearCache must also drop the warm in-memory entry, so the next request regenerates the
+	// derivative and writes it back to the cache disk.
+	if clearErr := image.From(ctx).ClearCache(ctx, ""); clearErr != nil {
+		t.Fatalf("ClearCache: %v", clearErr)
+	}
+	rec3 := httptest.NewRecorder()
+	app.ServeHTTP(rec3, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+url, nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("post-clear GET = %d", rec3.Code)
+	}
+	etag := strings.TrimSuffix(strings.TrimPrefix(rec3.Header().Get("ETag"), `W/"`), `"`)
+	if _, getErr := storage.From(ctx).Get(ctx, ".image-cache/photos/warm.png/"+etag+".png"); getErr != nil {
+		t.Fatalf("ClearCache left a stale in-memory entry; derivative was not regenerated: %v", getErr)
 	}
 }
