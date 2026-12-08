@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	stdimage "image"
+	"image/color"
 	"image/color/palette"
 	stddraw "image/draw"
 	"image/gif"
@@ -343,9 +344,22 @@ func encodeAnimatedFrames(frames []*stdimage.NRGBA, delaysMs []int, loop int, fo
 			Disposal:  make([]byte, len(frames)),
 			Image:     make([]*stdimage.Paletted, 0, len(frames)),
 		}
+		// Reserve one palette slot for transparency so animated stickers keep their alpha.
+		const transparentIndex = 255
+		gifPalette := make(color.Palette, 0, transparentIndex+1)
+		gifPalette = append(gifPalette, palette.Plan9[:transparentIndex]...)
+		gifPalette = append(gifPalette, color.Transparent)
 		for i, frame := range frames {
-			pm := stdimage.NewPaletted(frame.Bounds(), palette.Plan9)
-			stddraw.FloydSteinberg.Draw(pm, pm.Bounds(), frame, frame.Bounds().Min)
+			rect := frame.Bounds()
+			pm := stdimage.NewPaletted(rect, gifPalette)
+			stddraw.FloydSteinberg.Draw(pm, pm.Bounds(), frame, rect.Min)
+			for y := rect.Min.Y; y < rect.Max.Y; y++ {
+				for x := rect.Min.X; x < rect.Max.X; x++ {
+					if frame.NRGBAAt(x, y).A == 0 {
+						pm.SetColorIndex(x, y, transparentIndex)
+					}
+				}
+			}
 			anim.Image = append(anim.Image, pm)
 			anim.Disposal[i] = gif.DisposalNone
 			if i < len(delaysMs) {

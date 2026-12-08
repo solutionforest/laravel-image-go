@@ -529,7 +529,9 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 						}
 						serveFormat = explicit
 					} else {
-						serveFormat = GIF
+						// Go can encode animated WebP, so keep the source container (and its
+						// alpha) for default/negotiated requests; use GIF only when explicit.
+						serveFormat = WebP
 					}
 				default:
 					return nil, newUnsupportedFormatError(fmt.Sprintf(

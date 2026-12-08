@@ -22,6 +22,8 @@ import (
 	"go.laravel.com/config"
 	"go.laravel.com/storage"
 
+	"github.com/gen2brain/webp"
+
 	image "github.com/solutionforest/laravel-image-go"
 )
 
@@ -805,17 +807,17 @@ func TestAnimatedWebPRoutePassthroughFiltersAndFallsBack(t *testing.T) {
 		t.Fatal("icc=strip should remove ICCP and still strip EXIF")
 	}
 
-	// Negotiated/defaulted output for an animated source falls back to animated GIF.
+	// Defaulted output for an animated WebP keeps animated WebP (preserving alpha).
 	rec = get(urlFor(image.NewTransform().Width(16)))
-	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
 		t.Fatalf("resize = %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
-	g, gifErr := gif.DecodeAll(bytes.NewReader(cached(rec.Header().Get("ETag"), "gif")))
-	if gifErr != nil {
-		t.Fatalf("decode fallback gif: %v", gifErr)
+	resized, webpErr := webp.DecodeAll(bytes.NewReader(cached(rec.Header().Get("ETag"), "webp")))
+	if webpErr != nil {
+		t.Fatalf("decode resized webp: %v", webpErr)
 	}
-	if len(g.Image) != 4 || g.Image[0].Bounds().Dx() != 16 {
-		t.Fatalf("fallback gif frames=%d width=%d, want 4x16", len(g.Image), g.Image[0].Bounds().Dx())
+	if len(resized.Image) != 4 || resized.Image[0].Bounds().Dx() != 16 {
+		t.Fatalf("resized webp frames=%d width=%d, want 4x16", len(resized.Image), resized.Image[0].Bounds().Dx())
 	}
 
 	// anim=first flattens to a single frame.
@@ -829,5 +831,97 @@ func TestAnimatedWebPRoutePassthroughFiltersAndFallsBack(t *testing.T) {
 	}
 	if len(flat.Image) != 1 {
 		t.Fatalf("anim=first frames=%d, want 1", len(flat.Image))
+	}
+}
+
+func makeTransparentAnimatedWebP(frames, width, height int) []byte {
+	anim := &webp.WEBP{LoopCount: 0, Delay: make([]int, frames)}
+	for i := range frames {
+		img := stdimage.NewNRGBA(stdimage.Rect(0, 0, width, height))
+		fill := color.NRGBA{R: uint8(60 + i*30), G: 120, B: 200, A: 255}
+		for y := height / 4; y < 3*height/4; y++ {
+			for x := width / 4; x < 3*width/4; x++ {
+				img.SetNRGBA(x, y, fill)
+			}
+		}
+		anim.Image = append(anim.Image, img)
+		anim.Delay[i] = 100
+	}
+	var buf bytes.Buffer
+	if err := webp.EncodeAll(&buf, anim, webp.Options{Quality: 90, Lossless: true}); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func TestTransparentAnimatedWebPResizeKeepsAlpha(t *testing.T) {
+	seed := makeTransparentAnimatedWebP(4, 32, 24)
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	ctx := app.Context(context.Background())
+	if putErr := storage.From(ctx).Put(ctx, "anim/transparent.webp", seed); putErr != nil {
+		t.Fatalf("put transparent webp: %v", putErr)
+	}
+	get := func(tr image.Transform) *httptest.ResponseRecorder {
+		u, urlErr := image.URL(ctx, "anim/transparent.webp", tr)
+		if urlErr != nil {
+			t.Fatalf("url: %v", urlErr)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+u, nil))
+		return rec
+	}
+	cached := func(rec *httptest.ResponseRecorder, ext string) []byte {
+		etag := rec.Header().Get("ETag")
+		key := strings.TrimSuffix(strings.TrimPrefix(etag, `W/"`), `"`)
+		data, getErr := storage.From(ctx).Get(ctx, ".image-cache/anim/transparent.webp/"+key+"."+ext)
+		if getErr != nil {
+			t.Fatalf("read %s cache: %v", ext, getErr)
+		}
+		return data
+	}
+
+	// No fm -> animated WebP output (not an opaque GIF).
+	rec := get(image.NewTransform().Width(16))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("resize = %d %q, want image/webp", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	anim, err := webp.DecodeAll(bytes.NewReader(cached(rec, "webp")))
+	if err != nil {
+		t.Fatalf("decode resized webp: %v", err)
+	}
+	if len(anim.Image) != 4 {
+		t.Fatalf("webp frames = %d, want 4", len(anim.Image))
+	}
+	if _, _, _, a := anim.Image[0].At(0, 0).RGBA(); a != 0 {
+		t.Fatalf("corner alpha = %d, want 0 (transparent)", a)
+	}
+
+	// Explicit fm=gif still keeps a transparent palette entry.
+	rec = get(image.NewTransform().Width(16).Format(image.GIF))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+		t.Fatalf("fm=gif = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	g, gifErr := gif.DecodeAll(bytes.NewReader(cached(rec, "gif")))
+	if gifErr != nil {
+		t.Fatalf("decode resized gif: %v", gifErr)
+	}
+	if _, _, _, a := g.Image[0].At(0, 0).RGBA(); a != 0 {
+		t.Fatalf("gif corner alpha = %d, want 0", a)
 	}
 }
