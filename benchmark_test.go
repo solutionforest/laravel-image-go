@@ -4,6 +4,7 @@ import (
 	"bytes"
 	stdimage "image"
 	"image/jpeg"
+	"os"
 	"testing"
 
 	"github.com/disintegration/imaging"
@@ -84,6 +85,57 @@ func BenchmarkCoverWebP(b *testing.B) {
 			b.Fatal(err)
 		}
 		out, err := img.Cover(400, 400).ToWebP().Quality(82).Bytes()
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchSink = len(out)
+	}
+}
+
+// BenchmarkCoverAVIF exercises the AVIF encoder added in AHL-703 on the same cold
+// decode -> cover 400x400 path. gen2brain/avif is the slowest codec here, so this is
+// the number users pay whenever fm=auto negotiates AVIF.
+func BenchmarkCoverAVIF(b *testing.B) {
+	src := syntheticJPEG(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		img, err := image.FromBytes(src)
+		if err != nil {
+			b.Fatal(err)
+		}
+		out, err := img.Cover(400, 400).ToAVIF().Quality(82).Bytes()
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchSink = len(out)
+	}
+}
+
+// BenchmarkCoverJPEGWithICC runs the same cover 400x400 -> JPEG q82 pipeline on a source
+// carrying a Display P3 profile. AHL-702 made the library read the profile and re-embed it
+// on encode; comparing with BenchmarkCoverJPEG shows the overhead of that path.
+func BenchmarkCoverJPEGWithICC(b *testing.B) {
+	icc, err := os.ReadFile("testdata/DisplayP3.icc")
+	if err != nil {
+		b.Fatalf("read ICC fixture: %v", err)
+	}
+	base, err := image.FromBytes(syntheticJPEG(b))
+	if err != nil {
+		b.Fatalf("decode synthetic source: %v", err)
+	}
+	src, err := base.WithICCProfile(icc).ToJPG().Quality(90).Bytes()
+	if err != nil {
+		b.Fatalf("encode source with ICC: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		img, err := image.FromBytes(src)
+		if err != nil {
+			b.Fatal(err)
+		}
+		out, err := img.Cover(400, 400).ToJPG().Quality(82).Bytes()
 		if err != nil {
 			b.Fatal(err)
 		}
