@@ -445,51 +445,38 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 
 	stripICC := transform.EffectiveStripICC(m.cfg.StripICC)
 	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, outQuality, stripICC)
-	etag := `W/"` + keyHash + `"`
-
-	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
-		resp := web.NoContent().
-			WithStatus(http.StatusNotModified).
-			WithHeader("ETag", etag).
-			WithHeader("Cache-Control", cacheControlHeader(maxAge, m.cfg.Private))
-		if varyAccept {
-			resp = resp.WithHeader("Vary", "Accept")
-		}
-		return resp
-	}
-
 	cacheDisk := m.resolveDisk(r, m.cfg.CacheDisk)
 	cacheRoot := strings.Trim(m.cfg.CachePath, "/")
-	cacheFile := fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, keyHash, outFormat.Extension())
+	aliasPath := fmt.Sprintf("%s/%s/%s.alias", cacheRoot, sourcePath, keyHash)
 
-	// In-memory derivative cache (optional): a warm entry skips all storage round-trips.
-	if mem != nil {
-		if cached, ok := mem.get(cacheFile); ok {
-			return m.buildResponse(cached, outFormat, etag, varyAccept, maxAge)
-		}
+	// Resolve a derivative alias (animated and ICC fallbacks) BEFORE the conditional and cache
+	// checks so warm requests get a 304 or the cached derivative without fetching the source.
+	served := derivativeAlias{format: outFormat, hash: keyHash}
+	if alias, ok := loadAlias(r, mem, cacheDisk, aliasPath); ok {
+		served = alias
+	}
+	etag := `W/"` + served.hash + `"`
+	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
+		return m.notModifiedResponse(etag, varyAccept, maxAge)
+	}
+	if data, ok := cachedDerivative(r, mem, cacheDisk, derivativeFile(cacheRoot, sourcePath, served)); ok {
+		return m.buildResponse(data, served.format, etag, varyAccept, maxAge)
 	}
 
-	// Fast path: cache hit
-	if cached, cacheErr := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); cacheErr == nil {
-		if mem != nil {
-			mem.put(cacheFile, cached)
-		}
-		return m.buildResponse(cached, outFormat, etag, varyAccept, maxAge)
-	}
-
-	// Singleflight deduplication per derivative key. The shared work must not inherit the
+	// Singleflight deduplication per negotiated key. The shared work must not inherit the
 	// leader's request context: if the first client disconnects, every waiter would otherwise
 	// fail. WithoutCancel keeps it alive (bounded by our own timeout) so waiters still get a
 	// result.
 	workCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 	defer cancel()
-	val, flightErr, _ := m.flights.Do(cacheFile, func() (any, error) {
-		// Re-check cache after winning singleflight
-		if cached, cacheErr := cacheDisk.GetWithLimit(workCtx, cacheFile, maxSourceBytes); cacheErr == nil {
-			if mem != nil {
-				mem.put(cacheFile, cached)
-			}
-			return derivativeResult{data: cached, format: outFormat, hash: keyHash}, nil
+	val, flightErr, _ := m.flights.Do(keyHash, func() (any, error) {
+		// A concurrent winner may have written the alias and derivative while we waited.
+		served := derivativeAlias{format: outFormat, hash: keyHash}
+		if alias, ok := loadAlias(workCtx, mem, cacheDisk, aliasPath); ok {
+			served = alias
+		}
+		if data, ok := cachedDerivative(workCtx, mem, cacheDisk, derivativeFile(cacheRoot, sourcePath, served)); ok {
+			return derivativeResult{data: data, format: served.format, hash: served.hash}, nil
 		}
 
 		// Fetch the source first: I/O should not hold a CPU slot.
@@ -555,34 +542,57 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			}
 		}
 
-		// A negotiated/defaulted format changes for animation; recompute the cache key/file so
-		// bytes are stored and labelled under the real format.
-		serveHash := keyHash
-		targetFile := cacheFile
-		if serveFormat != outFormat {
-			serveHash = cacheHash(sourcePath, size, modUnix, &transform, serveFormat, outQuality, stripICC)
-			targetFile = fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, serveHash, serveFormat.Extension())
-			if mem != nil {
-				if cached, ok := mem.get(targetFile); ok {
-					return derivativeResult{data: cached, format: serveFormat, hash: serveHash}, nil
+		// ICC fallback: a negotiated/defaulted AVIF cannot carry a non-sRGB colour profile, so
+		// serve WebP (the next accepted format) instead. Explicit fm=avif is honoured as before.
+		negotiatedAuto := transform.OutputFormat() == "" || transform.OutputFormat() == FormatAuto
+		if !animatedJob && !passthrough && serveFormat == AVIF && !stripICC && negotiatedAuto &&
+			readSourceICC(raw) == SourceICCNonSRGB {
+			fallback := m.cfg.Format
+			if fallback == "" {
+				if inferred, ok := FormatFromPath(sourcePath); ok {
+					fallback = inferred
+				} else {
+					fallback = JPEG
 				}
 			}
-			if cached, cacheErr := cacheDisk.GetWithLimit(workCtx, targetFile, maxSourceBytes); cacheErr == nil {
-				if mem != nil {
-					mem.put(targetFile, cached)
-				}
-				return derivativeResult{data: cached, format: serveFormat, hash: serveHash}, nil
+			serveFormat = applyICCFallback(AVIF, accept, fallback, SourceICCNonSRGB, true)
+		}
+
+		// A negotiated/defaulted format can resolve to a different effective format (animation or
+		// ICC fallback). Recompute the cache key/file so bytes are stored and labelled under the
+		// real format, and record an alias on the negotiated key for warm requests.
+		serveHash := keyHash
+		if serveFormat != outFormat {
+			serveHash = cacheHash(sourcePath, size, modUnix, &transform, serveFormat, outQuality, stripICC)
+		}
+		targetFile := derivativeFile(cacheRoot, sourcePath, derivativeAlias{format: serveFormat, hash: serveHash})
+		if serveHash != keyHash {
+			if data, ok := cachedDerivative(workCtx, mem, cacheDisk, targetFile); ok {
+				storeAlias(workCtx, mem, cacheDisk, aliasPath, derivativeAlias{format: serveFormat, hash: serveHash})
+				return derivativeResult{data: data, format: serveFormat, hash: serveHash}, nil
 			}
 		}
 
 		if passthrough {
 			data := raw
-			if anim.format == WebP {
+			switch anim.format {
+			case WebP:
 				sanitized, ok := sanitizeAnimatedWebP(raw, stripICC)
 				if !ok {
 					return nil, newDecodeError("malformed animated WebP container; refusing to pass through unsanitised metadata")
 				}
 				data = sanitized
+			case GIF:
+				sanitized, ok := sanitizeGIF(raw)
+				if !ok {
+					return nil, newDecodeError("malformed GIF container; refusing to pass through unsanitised metadata")
+				}
+				data = sanitized
+			case JPEG, PNG, AVIF, BMP:
+				// Static formats never reach the pass-through branch.
+			}
+			if serveHash != keyHash {
+				storeAlias(workCtx, mem, cacheDisk, aliasPath, derivativeAlias{format: serveFormat, hash: serveHash})
 			}
 			if mem != nil {
 				mem.put(targetFile, data)
@@ -628,6 +638,9 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		if encErr != nil {
 			return nil, encErr
 		}
+		if serveHash != keyHash {
+			storeAlias(workCtx, mem, cacheDisk, aliasPath, derivativeAlias{format: serveFormat, hash: serveHash})
+		}
 		if mem != nil {
 			mem.put(targetFile, encoded)
 		}
@@ -654,6 +667,98 @@ type derivativeResult struct {
 	data   []byte
 	format Format
 	hash   string
+}
+
+// derivativeAlias maps a negotiated key to the format and hash actually served (animated and ICC
+// fallbacks), persisted as a tiny `<key_hash>.alias` file beside the derivative.
+type derivativeAlias struct {
+	format Format
+	hash   string
+}
+
+func derivativeFile(cacheRoot, sourcePath string, alias derivativeAlias) string {
+	return fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, alias.hash, alias.format.Extension())
+}
+
+func encodeAlias(alias derivativeAlias) []byte {
+	return []byte(string(alias.format) + " " + alias.hash + "\n")
+}
+
+func parseAlias(data []byte) (derivativeAlias, bool) {
+	text := strings.TrimSpace(string(data))
+	formatName, hash, ok := strings.Cut(text, " ")
+	if !ok || hash == "" || len(hash) > 128 {
+		return derivativeAlias{}, false
+	}
+	format, err := ParseFormat(formatName)
+	if err != nil {
+		return derivativeAlias{}, false
+	}
+	for _, r := range hash {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+			return derivativeAlias{}, false
+		}
+	}
+	return derivativeAlias{format: format, hash: hash}, true
+}
+
+// loadAlias reads an alias from memory, then the derivative cache disk.
+func loadAlias(ctx context.Context, mem *lruCache, cacheDisk *storage.Disk, file string) (derivativeAlias, bool) {
+	if mem != nil {
+		if data, ok := mem.get(file); ok {
+			if alias, parsed := parseAlias(data); parsed {
+				return alias, true
+			}
+		}
+	}
+	if data, err := cacheDisk.GetWithLimit(ctx, file, 4096); err == nil {
+		if alias, parsed := parseAlias(data); parsed {
+			if mem != nil {
+				mem.put(file, data)
+			}
+			return alias, true
+		}
+	}
+	return derivativeAlias{}, false
+}
+
+// storeAlias persists an alias beside the derivative, best-effort on disk but always in memory.
+func storeAlias(ctx context.Context, mem *lruCache, cacheDisk *storage.Disk, file string, alias derivativeAlias) {
+	data := encodeAlias(alias)
+	if mem != nil {
+		mem.put(file, data)
+	}
+	// Best-effort: the in-memory alias still resolves warm requests if the write fails.
+	if putErr := cacheDisk.Put(ctx, file, data); putErr != nil {
+		return
+	}
+}
+
+// cachedDerivative returns a cached derivative from memory or disk, if present.
+func cachedDerivative(ctx context.Context, mem *lruCache, cacheDisk *storage.Disk, file string) ([]byte, bool) {
+	if mem != nil {
+		if data, ok := mem.get(file); ok {
+			return data, true
+		}
+	}
+	if data, err := cacheDisk.GetWithLimit(ctx, file, maxSourceBytes); err == nil {
+		if mem != nil {
+			mem.put(file, data)
+		}
+		return data, true
+	}
+	return nil, false
+}
+
+func (m *Manager) notModifiedResponse(etag string, varyAccept bool, maxAge int) *web.Response {
+	resp := web.NoContent().
+		WithStatus(http.StatusNotModified).
+		WithHeader("ETag", etag).
+		WithHeader("Cache-Control", cacheControlHeader(maxAge, m.cfg.Private))
+	if varyAccept {
+		resp = resp.WithHeader("Vary", "Accept")
+	}
+	return resp
 }
 
 func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool, maxAge int) *web.Response {

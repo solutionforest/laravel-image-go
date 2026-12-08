@@ -99,6 +99,80 @@ func skipGIFSubBlocks(data []byte, pos int) (int, bool) {
 	}
 }
 
+// sanitizeGIF removes application-extension blocks whose identifier is `XMP DataXMP`, keeping
+// `NETSCAPE2.0` and every other block, and rewrites the container up to its trailer.
+//
+// It fails closed (returns false) when the block structure cannot be walked to the trailer,
+// because a malformed GIF may hide metadata that could not be removed.
+func sanitizeGIF(data []byte) ([]byte, bool) {
+	if len(data) < 13 {
+		return nil, false
+	}
+	header := string(data[:6])
+	if header != "GIF87a" && header != "GIF89a" {
+		return nil, false
+	}
+	packed := data[10]
+	headerEnd := 13
+	if packed&0x80 != 0 {
+		headerEnd += 3 * (1 << ((packed & 0x07) + 1))
+	}
+	if headerEnd > len(data) {
+		return nil, false
+	}
+	out := make([]byte, 0, len(data))
+	out = append(out, data[:headerEnd]...)
+
+	pos := headerEnd
+	reachedTrailer := false
+loop:
+	for pos < len(data) {
+		switch data[pos] {
+		case 0x3B: // trailer
+			out = append(out, 0x3B)
+			reachedTrailer = true
+			break loop
+		case 0x21: // extension
+			if pos+2 > len(data) {
+				return nil, false
+			}
+			label := data[pos+1]
+			next, ok := skipGIFSubBlocks(data, pos+2)
+			if !ok {
+				return nil, false
+			}
+			isXMP := label == 0xFF && data[pos+2] == 11 && pos+14 <= len(data) &&
+				string(data[pos+3:pos+14]) == "XMP DataXMP"
+			if !isXMP {
+				out = append(out, data[pos:next]...)
+			}
+			pos = next
+		case 0x2C: // image descriptor
+			if pos+10 > len(data) {
+				return nil, false
+			}
+			localPacked := data[pos+9]
+			cursor := pos + 10
+			if localPacked&0x80 != 0 {
+				cursor += 3 * (1 << ((localPacked & 0x07) + 1))
+			}
+			cursor++ // LZW minimum code size
+			next, ok := skipGIFSubBlocks(data, cursor)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, data[pos:next]...)
+			pos = next
+		default:
+			return nil, false
+		}
+	}
+	if !reachedTrailer {
+		return nil, false
+	}
+	return out, true
+}
+
 func webpAnimationInfo(data []byte) (frames, width, height int, ok bool) {
 	if len(data) < 12 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
 		return 0, 0, 0, false
