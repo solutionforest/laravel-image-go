@@ -246,6 +246,8 @@ var (
 	ErrInvalidParameter error = &statusError{msg: "image: invalid parameter", status: http.StatusBadRequest}
 	// ErrInvalidSignature indicates a missing or invalid signed URL signature (HTTP 403).
 	ErrInvalidSignature error = &statusError{msg: "image: invalid or missing URL signature", status: http.StatusForbidden}
+	// ErrExpired indicates a signed URL whose `exp` unix timestamp has passed (HTTP 403).
+	ErrExpired error = &statusError{msg: "image: URL has expired", status: http.StatusForbidden}
 	// ErrNotFound indicates a missing source image (HTTP 404).
 	ErrNotFound error = &statusError{msg: "image: source image not found", status: http.StatusNotFound}
 	// ErrTooLarge indicates dimensions or source size exceed configured limits (HTTP 422).

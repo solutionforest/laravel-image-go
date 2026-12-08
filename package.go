@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 
@@ -51,6 +52,10 @@ type Config struct {
 	Private bool
 	// Route sets the dynamic route prefix (IMAGE_ROUTE, default "/img"; empty disables route).
 	Route string
+	// Presets maps named URL presets used via `p=<name>` (IMAGE_PRESETS).
+	Presets Presets
+	// PresetsOnly rejects any non-preset visual parameter (IMAGE_PRESETS_ONLY, default false).
+	PresetsOnly bool
 	// Driver overrides the default PureGoDriver (optional).
 	Driver Driver
 }
@@ -89,6 +94,14 @@ func (c Config) Validate() error {
 	for part := range strings.SplitSeq(trimmed, "/") {
 		if part == "" || part == "." || part == ".." {
 			return errors.New("image: IMAGE_CACHE_PATH must not contain empty, '.', or '..' segments")
+		}
+	}
+	for name, query := range c.Presets {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("image: IMAGE_PRESETS names must not be empty")
+		}
+		if _, _, err := ParseTransformWithPresets(query, nil, false); err != nil {
+			return fmt.Errorf("image: IMAGE_PRESETS[%s]: %w", name, err)
 		}
 	}
 	return nil
@@ -150,6 +163,14 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 	cfg.MaxAge = env.Int("IMAGE_MAX_AGE", cfg.MaxAge)
 	cfg.Private = env.Bool("IMAGE_PRIVATE", cfg.Private)
 	cfg.Route = env.String("IMAGE_ROUTE", cfg.Route)
+	cfg.PresetsOnly = env.Bool("IMAGE_PRESETS_ONLY", cfg.PresetsOnly)
+	if rawPresets := env.String("IMAGE_PRESETS", ""); rawPresets != "" {
+		presets, parseErr := ParsePresets(rawPresets)
+		if parseErr != nil {
+			return parseErr
+		}
+		cfg.Presets = presets
+	}
 
 	for _, fn := range m.configure {
 		if fn != nil {
@@ -223,6 +244,63 @@ func URL(ctx context.Context, sourcePath string, t Transform) (string, error) {
 	return From(ctx).URL(sourcePath, t)
 }
 
+// URLUntil builds a signed dynamic image URL bound to a unix expiry (exp).
+func (m *Manager) URLUntil(sourcePath string, t Transform, expiresAt int64) (string, error) {
+	if m.cfg.SignKey == "" {
+		return "", errors.New("image: signing key is empty; set IMAGE_SIGN_KEY or APP_KEY")
+	}
+	return SignedURLUntil(m.cfg.Route, m.cfg.SignKey, sourcePath, t, expiresAt)
+}
+
+// PresetURL builds a signed `p=<preset>` URL using the Manager's configured presets. Overrides
+// replace the preset's matching parameters and are covered by the signature.
+func (m *Manager) PresetURL(sourcePath, preset string, overrides Transform) (string, error) {
+	if m.cfg.SignKey == "" {
+		return "", errors.New("image: signing key is empty; set IMAGE_SIGN_KEY or APP_KEY")
+	}
+	return SignedPresetURL(m.cfg.Route, m.cfg.SignKey, sourcePath, preset, m.cfg.Presets, overrides)
+}
+
+// Srcset builds a width-descriptor srcset string (`"...?w=320&s=... 320w, ..."`) for the given
+// widths, defaulting to 320, 640, 960, and 1280 when widths is empty.
+func (m *Manager) Srcset(sourcePath string, t Transform, widths []int) (string, error) {
+	if len(widths) == 0 {
+		widths = []int{320, 640, 960, 1280}
+	}
+	parts := make([]string, 0, len(widths))
+	for _, width := range widths {
+		if width <= 0 {
+			return "", newInvalidParamError("srcset widths must be positive")
+		}
+		u, err := m.URL(sourcePath, t.Width(width))
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, fmt.Sprintf("%s %dw", u, width))
+	}
+	return strings.Join(parts, ", "), nil
+}
+
+// SrcsetDPR builds a DPR-descriptor srcset string (`"...?dpr=2&s=... 2x, ..."`) for the given
+// device pixel ratios, defaulting to 1, 2, and 3 when dprs is empty.
+func (m *Manager) SrcsetDPR(sourcePath string, t Transform, dprs []int) (string, error) {
+	if len(dprs) == 0 {
+		dprs = []int{1, 2, 3}
+	}
+	parts := make([]string, 0, len(dprs))
+	for _, dpr := range dprs {
+		if dpr < 1 || dpr > 4 {
+			return "", newInvalidParamError("srcset dprs must be between 1 and 4")
+		}
+		u, err := m.URL(sourcePath, t.DPR(dpr))
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, fmt.Sprintf("%s %dx", u, dpr))
+	}
+	return strings.Join(parts, ", "), nil
+}
+
 // Decode decodes bytes using the Manager's pixel limit and configured Driver.
 func (m *Manager) Decode(data []byte) (*Image, error) {
 	return FromBytesWithDriver(data, m.cfg.MaxPixels, m.cfg.Driver)
@@ -284,7 +362,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	transform, sig, err := ParseTransform(r.URL.RawQuery)
+	transform, sig, err := ParseTransformWithPresets(r.URL.RawQuery, m.cfg.Presets, m.cfg.PresetsOnly)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -293,6 +371,17 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	}
 	if valErr := transform.Validate(m.cfg); valErr != nil {
 		return web.Fail(valErr)
+	}
+
+	maxAge := m.cfg.MaxAge
+	if exp, ok := transform.Expiry(); ok {
+		now := time.Now().Unix()
+		if now >= exp {
+			return web.Fail(ErrExpired)
+		}
+		if remaining := exp - now; remaining < int64(maxAge) {
+			maxAge = int(remaining)
+		}
 	}
 
 	accept := r.Header.Get("Accept")
@@ -323,7 +412,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		resp := web.NoContent().
 			WithStatus(http.StatusNotModified).
 			WithHeader("ETag", etag).
-			WithHeader("Cache-Control", cacheControlHeader(m.cfg.MaxAge, m.cfg.Private))
+			WithHeader("Cache-Control", cacheControlHeader(maxAge, m.cfg.Private))
 		if varyAccept {
 			resp = resp.WithHeader("Vary", "Accept")
 		}
@@ -336,7 +425,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 
 	// Fast path: cache hit
 	if cached, cacheErr := cacheDisk.GetWithLimit(r, cacheFile, maxSourceBytes); cacheErr == nil {
-		return m.buildResponse(cached, outFormat, etag, varyAccept)
+		return m.buildResponse(cached, outFormat, etag, varyAccept, maxAge)
 	}
 
 	// Singleflight deduplication per derivative key
@@ -385,14 +474,14 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if !ok {
 		return web.Fail(ErrEncode)
 	}
-	return m.buildResponse(data, outFormat, etag, varyAccept)
+	return m.buildResponse(data, outFormat, etag, varyAccept, maxAge)
 }
 
-func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool) *web.Response {
+func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool, maxAge int) *web.Response {
 	h := make(http.Header)
 	h.Set("Content-Type", format.MimeType())
 	h.Set("ETag", etag)
-	h.Set("Cache-Control", cacheControlHeader(m.cfg.MaxAge, m.cfg.Private))
+	h.Set("Cache-Control", cacheControlHeader(maxAge, m.cfg.Private))
 	h.Set("X-Content-Type-Options", "nosniff")
 	if varyAccept {
 		h.Set("Vary", "Accept")
@@ -427,7 +516,7 @@ func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Form
 	binary.LittleEndian.PutUint64(buf[0:8], uint64(size))
 	binary.LittleEndian.PutUint64(buf[8:16], uint64(modUnix))
 	_, _ = h.Write(buf[:])
-	_, _ = h.Write([]byte(t.Query()))
+	_, _ = h.Write([]byte(t.CacheQuery()))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(format))
 	_, _ = h.Write([]byte{byte(quality)})
