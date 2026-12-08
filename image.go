@@ -191,11 +191,13 @@ func ParseCropRect(s string) (CropRect, error) {
 // Any error encountered during chaining is retained and returned by Encode, Bytes, Save,
 // Store*, or Response.
 type Image struct {
-	nrgba   *stdimage.NRGBA
-	format  Format
-	quality int
-	driver  Driver
-	err     error
+	nrgba      *stdimage.NRGBA
+	format     Format
+	quality    int
+	driver     Driver
+	iccProfile []byte
+	stripICC   bool
+	err        error
 }
 
 // NewCanvas creates a blank transparent RGBA image (defaults to PNG encoding).
@@ -244,10 +246,11 @@ func FromBytesWithDriver(data []byte, maxPixels uint64, driver Driver) (*Image, 
 		return nil, err
 	}
 	return &Image{
-		nrgba:   decoded.NRGBA,
-		format:  decoded.Format,
-		quality: DefaultQuality,
-		driver:  driver,
+		nrgba:      decoded.NRGBA,
+		format:     decoded.Format,
+		quality:    DefaultQuality,
+		driver:     driver,
+		iccProfile: decoded.ICCProfile,
 	}, nil
 }
 
@@ -372,6 +375,21 @@ func (img *Image) DominantColor() Color {
 
 // NRGBA returns the underlying pixel buffer.
 func (img *Image) NRGBA() *stdimage.NRGBA { return img.nrgba }
+
+// ICCProfile returns the source ICC colour profile, if any.
+func (img *Image) ICCProfile() []byte { return img.iccProfile }
+
+// WithICCProfile replaces the ICC profile carried by the image.
+func (img *Image) WithICCProfile(icc []byte) *Image {
+	img.iccProfile = icc
+	return img
+}
+
+// StripICC drops the ICC colour profile from output (equivalent to `icc=strip`).
+func (img *Image) StripICC() *Image {
+	img.stripICC = true
+	return img
+}
 
 // -----------------------------------------------------------------------------
 // Geometry operations
@@ -720,7 +738,9 @@ func (img *Image) Optimize(format Format, quality int) *Image {
 	return img
 }
 
-// Encode encodes the image into an explicit format and quality.
+// Encode encodes the image into an explicit format and quality. ICC profiles are preserved by
+// default; call StripICC to drop them. EXIF/GPS metadata is never written because encoding starts
+// from the decoded pixel buffer.
 func (img *Image) Encode(format Format, quality int) ([]byte, error) {
 	if img.err != nil {
 		return nil, img.err
@@ -731,7 +751,14 @@ func (img *Image) Encode(format Format, quality int) ([]byte, error) {
 	if format == "" {
 		format = JPEG
 	}
-	return img.driver.Encode(img.nrgba, format, quality)
+	data, err := img.driver.Encode(img.nrgba, format, quality)
+	if err != nil {
+		return nil, err
+	}
+	if !img.stripICC && len(img.iccProfile) > 0 {
+		data = embedICC(data, format, img.iccProfile)
+	}
+	return data, nil
 }
 
 // Bytes encodes using the currently configured format and quality.

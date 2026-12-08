@@ -208,6 +208,8 @@ flowchart LR
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
 | `q` | `1..100` | Lossy output quality |
+| `icc` | `strip`, `keep` | Drop or keep the source ICC colour profile (default: keep; EXIF/GPS is always stripped) |
+| `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
 | `s` | 32-char lowercase hex | Required truncated HMAC-SHA256 signature |
@@ -260,6 +262,14 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
 | `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
 | `IMAGE_AVIF_SPEED` | `8` | AVIF encode speed `0` (slowest/best) .. `10` (fastest); mirrors the Rust sibling |
+| `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
+| `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
+
+### Metadata & animation limitations
+
+- EXIF/XMP is never re-encoded. Animated pass-through strips WebP `EXIF`/`XMP ` chunks and, with `icc=strip`, the `ICCP` chunk.
+- The pure-Go driver keeps ICC for JPEG/PNG/WebP. The `gen2brain/avif` encoder does not embed ICC profiles, so `fm=auto` resolving to AVIF drops the profile; prefer `fm=webp` / `fm=jpg` when colour fidelity matters.
+- Animated GIF and WebP are resized frame-by-frame; `fm=webp` produces animated WebP and `fm=gif` produces animated GIF. Negotiated/defaulted formats keep animation instead of flattening.
 
 > **Progressive JPEG / interlaced PNG:** not supported. The pure-Go stdlib encoders (`image/jpeg`, `image/png`) cannot emit progressive or interlaced output, so no `IMAGE_PROGRESSIVE` option is offered. Use a custom `Driver` (e.g. a future `libvips` backend) if you need it.
 
