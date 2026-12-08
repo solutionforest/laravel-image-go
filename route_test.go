@@ -134,6 +134,21 @@ func TestSignedDynamicImageRouteEndToEnd(t *testing.T) {
 		t.Fatalf("Vary = %q, want Accept", vary)
 	}
 
+	// 4b. fm=auto prefers AVIF over WebP, matching the Rust sibling.
+	reqAVIF := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+autoURL, nil)
+	reqAVIF.Header.Set("Accept", "image/avif,image/webp,*/*")
+	recAVIF := httptest.NewRecorder()
+	app.ServeHTTP(recAVIF, reqAVIF)
+	if recAVIF.Code != http.StatusOK {
+		t.Fatalf("auto AVIF GET = %d: %s", recAVIF.Code, recAVIF.Body.String())
+	}
+	if ct := recAVIF.Header().Get("Content-Type"); ct != "image/avif" {
+		t.Fatalf("auto AVIF Content-Type = %q, want image/avif", ct)
+	}
+	if _, decErr := image.FromReader(bytes.NewReader(recAVIF.Body.Bytes())); decErr != nil {
+		t.Fatalf("negotiated AVIF did not decode: %v", decErr)
+	}
+
 	// 5. Concurrent singleflight requests to an uncached derivative all succeed cleanly.
 	sfURL, err := image.URL(ctx, "photos/hero.png", image.NewTransform().Width(64).Height(64).Fit(image.FitContain).Format(image.PNG))
 	if err != nil {

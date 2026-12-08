@@ -403,7 +403,7 @@ func TestRotationFlipFormatsIOAndExifOrientation(t *testing.T) {
 		t.Fatalf("conditional flip dims = %dx%d", cond.Width(), cond.Height())
 	}
 
-	for _, fmt := range []image.Format{image.PNG, image.JPEG, image.WebP, image.GIF, image.BMP} {
+	for _, fmt := range []image.Format{image.PNG, image.JPEG, image.WebP, image.AVIF, image.GIF, image.BMP} {
 		data, err := img.Clone().Optimize(fmt, 85).Bytes()
 		if err != nil {
 			t.Fatalf("encode %s: %v", fmt, err)
@@ -420,9 +420,9 @@ func TestRotationFlipFormatsIOAndExifOrientation(t *testing.T) {
 		}
 	}
 
-	// Format helpers & unsupported AVIF encode error.
-	if _, err := img.Clone().ToAVIF().Bytes(); !errors.Is(err, image.ErrUnsupportedFormat) {
-		t.Fatalf("expected ErrUnsupportedFormat for AVIF, got %v", err)
+	// Format helpers.
+	if img.Clone().ToAVIF().Format() != image.AVIF {
+		t.Fatal("ToAVIF helper mismatch")
 	}
 	if img.Clone().ToJPG().Format() != image.JPEG ||
 		img.Clone().ToJPEG().Format() != image.JPEG ||

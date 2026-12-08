@@ -11,8 +11,12 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/gen2brain/avif"
 	"github.com/gen2brain/webp"
 	"golang.org/x/image/bmp"
 
@@ -45,7 +49,7 @@ func (f TransformationFunc) Apply(img *stdimage.NRGBA) error {
 }
 
 // Driver abstracts decoding, header inspection, and encoding so applications can swap in
-// custom backends (such as libvips via vipsgen) without changing application code.
+// custom backends (such as a custom libvips driver) without changing application code.
 type Driver interface {
 	Dimensions(data []byte) (width, height int, format Format, err error)
 	Decode(data []byte, maxPixels uint64) (*DecodedImage, error)
@@ -53,7 +57,7 @@ type Driver interface {
 }
 
 // PureGoDriver is the default zero-CGO driver supporting JPEG, PNG, WebP (lossy & lossless),
-// GIF, and BMP with pre-decode pixel-limit enforcement and EXIF auto-orientation.
+// AVIF, GIF, and BMP with pre-decode pixel-limit enforcement and EXIF auto-orientation.
 type PureGoDriver struct{}
 
 // Dimensions reads image dimensions and format from headers without full pixel decoding.
@@ -133,7 +137,13 @@ func (PureGoDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]b
 			return nil, newEncodeError(err.Error())
 		}
 	case AVIF:
-		return nil, newUnsupportedFormatError("avif encoding requires a custom driver (such as libvips or gen2brain/avif)")
+		// `IMAGE_AVIF_SPEED` (0 = slowest/best .. 10 = fastest) trades encode time for
+		// compression, matching the Rust sibling. Default 8 keeps on-the-fly AVIF responsive.
+		// Pass QualityAlpha explicitly so gen2brain/avif does not fall back to DefaultQuality (60).
+		opts := avif.Options{Quality: q, QualityAlpha: q, Speed: avifSpeed()}
+		if err := avif.Encode(buf, img, opts); err != nil {
+			return nil, newEncodeError(err.Error())
+		}
 	default:
 		return nil, newUnsupportedFormatError(string(format))
 	}
@@ -141,6 +151,19 @@ func (PureGoDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]b
 	// Copy out of the pooled buffer: the returned slice outlives this call, but the buffer
 	// itself is recycled by the next encoder.
 	return bytes.Clone(buf.Bytes()), nil
+}
+
+// avifSpeed reads IMAGE_AVIF_SPEED (0..=10), defaulting to 8.
+func avifSpeed() int {
+	raw := strings.TrimSpace(os.Getenv("IMAGE_AVIF_SPEED"))
+	if raw == "" {
+		return 8
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 8
+	}
+	return min(v, 10)
 }
 
 // isOpaqueNRGBA reports whether every pixel has full alpha.

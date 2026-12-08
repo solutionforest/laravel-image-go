@@ -29,7 +29,7 @@ const (
 type OutputFormat string
 
 const (
-	// FormatAuto negotiates WebP (or fallback) from the request's Accept header.
+	// FormatAuto negotiates AVIF, then WebP (or fallback) from the request's Accept header.
 	FormatAuto OutputFormat = "auto"
 )
 
@@ -102,7 +102,7 @@ func ParseOutputFormat(s string) (OutputFormat, error) {
 }
 
 // Resolve picks a concrete Format given an HTTP Accept header and fallback.
-// In the default pure-Go driver, FormatAuto negotiates WebP when accepted (falling back otherwise).
+// In the default pure-Go driver, FormatAuto negotiates AVIF, then WebP, falling back otherwise.
 func (o OutputFormat) Resolve(accept string, fallback Format) Format {
 	if o == "" {
 		return fallback
@@ -113,18 +113,22 @@ func (o OutputFormat) Resolve(accept string, fallback Format) Format {
 	return NegotiateAccept(accept, fallback)
 }
 
-// NegotiateAccept inspects an HTTP Accept header and selects WebP when accepted with q > 0.
+// NegotiateAccept inspects an HTTP Accept header and selects the best modern format.
+// It prefers AVIF over WebP (matching the Rust sibling), ignoring entries weighted q=0, and
+// falls back otherwise.
 func NegotiateAccept(accept string, fallback Format) Format {
 	if accept == "" {
 		return fallback
 	}
+	acceptsAvif := false
+	acceptsWebP := false
 	for entry := range strings.SplitSeq(accept, ",") {
 		parts := strings.Split(entry, ";")
 		media := strings.TrimSpace(parts[0])
 		zeroQ := false
 		for _, param := range parts[1:] {
 			p := strings.TrimSpace(param)
-			if qStr, ok := strings.CutPrefix(p, "q="); ok {
+			if qStr, ok := cutQParam(p); ok {
 				if q, err := strconv.ParseFloat(qStr, 64); err == nil && q <= 0 {
 					zeroQ = true
 				}
@@ -133,9 +137,26 @@ func NegotiateAccept(accept string, fallback Format) Format {
 		if zeroQ {
 			continue
 		}
-		if strings.EqualFold(media, "image/webp") {
-			return WebP
+		switch {
+		case strings.EqualFold(media, "image/avif"):
+			acceptsAvif = true
+		case strings.EqualFold(media, "image/webp"):
+			acceptsWebP = true
 		}
 	}
-	return fallback
+	switch {
+	case acceptsAvif:
+		return AVIF
+	case acceptsWebP:
+		return WebP
+	default:
+		return fallback
+	}
+}
+
+func cutQParam(param string) (string, bool) {
+	if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
+		return strings.TrimSpace(param[2:]), true
+	}
+	return "", false
 }
