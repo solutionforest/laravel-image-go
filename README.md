@@ -256,6 +256,12 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
 
+### Metadata & animation limitations
+
+- EXIF/XMP is never re-encoded. Animated pass-through strips WebP `EXIF`/`XMP ` chunks and, with `icc=strip`, the `ICCP` chunk.
+- The pure-Go driver keeps ICC for JPEG/PNG/WebP. AVIF output is not available from the default driver yet, so `fm=auto` negotiates WebP (AVIF needs a custom driver, tracked separately).
+- Animated GIF and WebP are resized frame-by-frame; `fm=webp` produces animated WebP and `fm=gif` produces animated GIF. Negotiated/defaulted formats fall back to GIF so animation is never broken.
+
 ---
 
 ## Custom Drivers & Transformations

@@ -8,6 +8,8 @@ import (
 	"image/color/palette"
 	stddraw "image/draw"
 	"image/gif"
+
+	"github.com/gen2brain/webp"
 )
 
 // animationInfo describes an animated (or static) GIF/WebP container without decoding pixels.
@@ -238,4 +240,128 @@ func clearNRGBARect(img *stdimage.NRGBA, r stdimage.Rectangle) {
 			img.Pix[o], img.Pix[o+1], img.Pix[o+2], img.Pix[o+3] = 0, 0, 0, 0
 		}
 	}
+}
+
+// transformAnimatedFrames decodes an animated GIF or WebP, applies the transform to every frame,
+// and encodes it back to GIF or WebP.
+func transformAnimatedFrames(
+	data []byte,
+	srcFormat, outFormat Format,
+	t Transform,
+	maxPixels uint64,
+	maxFrames, quality int,
+) ([]byte, error) {
+	frames, delays, loop, err := decodeAnimatedFrames(data, srcFormat, maxPixels, maxFrames)
+	if err != nil {
+		return nil, err
+	}
+	for i, frame := range frames {
+		img := &Image{nrgba: frame, format: srcFormat, quality: DefaultQuality, driver: PureGoDriver{}}
+		processed, applyErr := t.ApplyWithLimit(img, maxPixels)
+		if applyErr != nil {
+			return nil, applyErr
+		}
+		frames[i] = processed.NRGBA()
+	}
+	return encodeAnimatedFrames(frames, delays, loop, outFormat, quality)
+}
+
+func decodeAnimatedFrames(data []byte, format Format, maxPixels uint64, maxFrames int) (frames []*stdimage.NRGBA, delays []int, loop int, err error) {
+	switch format {
+	case GIF:
+		decoded, err := gif.DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, 0, newDecodeError(fmt.Sprintf("decode animated gif: %v", err))
+		}
+		if len(decoded.Image) > maxFrames {
+			return nil, nil, 0, newTooManyFramesError(len(decoded.Image), maxFrames)
+		}
+		frames = compositeGIFFrames(decoded)
+		delays = make([]int, len(decoded.Delay))
+		for i, delay := range decoded.Delay {
+			delays[i] = delay * 10 // centiseconds -> milliseconds
+		}
+		loop = max(decoded.LoopCount, 0)
+	case WebP:
+		decoded, err := webp.DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, 0, newDecodeError(fmt.Sprintf("decode animated webp: %v", err))
+		}
+		if len(decoded.Image) > maxFrames {
+			return nil, nil, 0, newTooManyFramesError(len(decoded.Image), maxFrames)
+		}
+		frames = make([]*stdimage.NRGBA, 0, len(decoded.Image))
+		for _, frame := range decoded.Image {
+			frames = append(frames, toNRGBA(frame))
+		}
+		delays = append([]int(nil), decoded.Delay...)
+		loop = decoded.LoopCount
+	default:
+		return nil, nil, 0, newUnsupportedFormatError(string(format))
+	}
+	if len(frames) == 0 {
+		return nil, nil, 0, newDecodeError("animated image contained no frames")
+	}
+	var total uint64
+	for _, frame := range frames {
+		b := frame.Bounds()
+		total += uint64(b.Dx()) * uint64(b.Dy())
+		if total > maxPixels {
+			return nil, nil, 0, newTooLargeError(b.Dx(), b.Dy(), maxPixels)
+		}
+	}
+	return frames, delays, loop, nil
+}
+
+func encodeAnimatedFrames(frames []*stdimage.NRGBA, delaysMs []int, loop int, format Format, quality int) ([]byte, error) {
+	if len(frames) == 0 {
+		return nil, newDecodeError("animated image contained no frames")
+	}
+	var buf bytes.Buffer
+	switch format {
+	case WebP:
+		anim := &webp.WEBP{
+			Image:     make([]stdimage.Image, 0, len(frames)),
+			Delay:     make([]int, 0, len(frames)),
+			LoopCount: loop,
+		}
+		for i, frame := range frames {
+			anim.Image = append(anim.Image, frame)
+			delay := 0
+			if i < len(delaysMs) {
+				delay = delaysMs[i]
+			}
+			anim.Delay = append(anim.Delay, delay)
+		}
+		if err := webp.EncodeAll(&buf, anim, webp.Options{Quality: clampInt(quality, 1, 100)}); err != nil {
+			return nil, newEncodeError(err.Error())
+		}
+	case GIF:
+		anim := &gif.GIF{
+			Delay:     make([]int, len(frames)),
+			LoopCount: loop,
+			Disposal:  make([]byte, len(frames)),
+			Image:     make([]*stdimage.Paletted, 0, len(frames)),
+		}
+		for i, frame := range frames {
+			pm := stdimage.NewPaletted(frame.Bounds(), palette.Plan9)
+			stddraw.FloydSteinberg.Draw(pm, pm.Bounds(), frame, frame.Bounds().Min)
+			anim.Image = append(anim.Image, pm)
+			anim.Disposal[i] = gif.DisposalNone
+			if i < len(delaysMs) {
+				anim.Delay[i] = delaysMs[i] / 10 // milliseconds -> centiseconds
+			}
+		}
+		anim.Config = stdimage.Config{
+			ColorModel: anim.Image[0].Palette,
+			Width:      anim.Image[0].Bounds().Dx(),
+			Height:     anim.Image[0].Bounds().Dy(),
+		}
+		if err := gif.EncodeAll(&buf, anim); err != nil {
+			return nil, newEncodeError(err.Error())
+		}
+	default:
+		return nil, newUnsupportedFormatError(string(format))
+	}
+	return buf.Bytes(), nil
 }

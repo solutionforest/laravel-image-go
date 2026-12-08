@@ -2,12 +2,18 @@ package image
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	stdimage "image"
 	"image/color"
 	"image/color/palette"
 	"image/gif"
+	"os"
+	"strings"
 	"testing"
+	"unicode/utf16"
+
+	"github.com/gen2brain/webp"
 )
 
 // syntheticICC is a small recognizable byte sequence that the codecs treat as an opaque profile.
@@ -142,10 +148,14 @@ func makeAnimatedGIF(frames, width, height int) []byte {
 	g := &gif.GIF{Config: stdimage.Config{Width: width, Height: height}}
 	for i := range frames {
 		pm := stdimage.NewPaletted(stdimage.Rect(0, 0, width, height), palette.Plan9)
-		fill := color.NRGBA{R: uint8(i * 20), G: 80, B: 120, A: 255}
 		for y := range height {
 			for x := range width {
-				pm.Set(x, y, fill)
+				pm.Set(x, y, color.NRGBA{
+					R: uint8((x*7 + i*40) % 256),
+					G: uint8((y*9 + i*25) % 256),
+					B: uint8((x + y + i*30) % 256),
+					A: 255,
+				})
 			}
 		}
 		g.Image = append(g.Image, pm)
@@ -194,5 +204,186 @@ func TestAnimatedGIFFrameAndPixelCaps(t *testing.T) {
 	}
 	if _, err := transformAnimatedGIF(src, tOut, 5_000, 200); statusCode(err) != 422 {
 		t.Fatalf("pixel cap error = %v (status %d), want 422", err, statusCode(err))
+	}
+}
+
+// iccDescription parses the ICC `desc` tag (`mluc` or ASCII `desc`).
+func iccDescription(icc []byte) string {
+	if len(icc) < 132 {
+		return ""
+	}
+	count := int(binary.BigEndian.Uint32(icc[128:132]))
+	for i := range count {
+		entry := 132 + i*12
+		if entry+12 > len(icc) {
+			break
+		}
+		if string(icc[entry:entry+4]) != "desc" {
+			continue
+		}
+		offset := int(binary.BigEndian.Uint32(icc[entry+4 : entry+8]))
+		size := int(binary.BigEndian.Uint32(icc[entry+8 : entry+12]))
+		end := min(offset+size, len(icc))
+		if offset >= end {
+			return ""
+		}
+		tag := icc[offset:end]
+		if len(tag) >= 28 && string(tag[0:4]) == "mluc" {
+			length := int(binary.BigEndian.Uint32(tag[20:24]))
+			stringOffset := int(binary.BigEndian.Uint32(tag[24:28]))
+			textEnd := min(stringOffset+length, len(tag))
+			if stringOffset < textEnd {
+				units := make([]uint16, 0, (textEnd-stringOffset)/2)
+				for j := stringOffset; j+1 < textEnd; j += 2 {
+					units = append(units, binary.BigEndian.Uint16(tag[j:j+2]))
+				}
+				return string(utf16.Decode(units))
+			}
+		} else if len(tag) >= 12 && string(tag[0:4]) == "desc" {
+			length := int(binary.BigEndian.Uint32(tag[8:12]))
+			textEnd := min(12+length, len(tag))
+			return strings.TrimRight(string(tag[12:textEnd]), "\x00")
+		}
+	}
+	return ""
+}
+
+func TestRealColorProfilesRoundTrip(t *testing.T) {
+	cases := []struct {
+		file string
+		want string
+	}{
+		{"testdata/DisplayP3.icc", "Display P3"},
+		{"testdata/AdobeRGB1998.icc", "Adobe RGB"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			icc, err := os.ReadFile(tc.file)
+			if err != nil {
+				t.Fatalf("read fixture: %v", err)
+			}
+			if desc := iccDescription(icc); !strings.Contains(desc, tc.want) {
+				t.Fatalf("fixture description = %q, want it to contain %q", desc, tc.want)
+			}
+			source, err := NewCanvasWithColor(64, 48, RGB(210, 140, 60)).
+				WithICCProfile(icc).ToJPG().Quality(90).Bytes()
+			if err != nil {
+				t.Fatalf("encode source: %v", err)
+			}
+			decoded, err := FromBytes(source)
+			if err != nil {
+				t.Fatalf("decode source: %v", err)
+			}
+			if !bytes.Equal(decoded.ICCProfile(), icc) {
+				t.Fatal("decoded profile differs from fixture")
+			}
+			output, err := decoded.Clone().Resize(32, 24).ToJPG().Bytes()
+			if err != nil {
+				t.Fatalf("re-encode: %v", err)
+			}
+			roundTrip, err := FromBytes(output)
+			if err != nil {
+				t.Fatalf("decode round-trip: %v", err)
+			}
+			if !bytes.Equal(roundTrip.ICCProfile(), icc) {
+				t.Fatal("profile should survive resize round-trip")
+			}
+			if desc := iccDescription(roundTrip.ICCProfile()); !strings.Contains(desc, tc.want) {
+				t.Fatalf("round-tripped description = %q, want %q", desc, tc.want)
+			}
+		})
+	}
+}
+
+// webpWithMetadata injects ICC, EXIF (GPS) and XMP chunks into the first VP8X-bearing WebP.
+func webpWithMetadata(data, icc []byte) []byte {
+	chunks, ok := parseRIFFChunks(data)
+	if !ok {
+		panic("invalid webp fixture")
+	}
+	out := []byte("RIFF\x00\x00\x00\x00WEBP")
+	for _, chunk := range chunks {
+		if string(chunk.fourcc[:]) == "VP8X" {
+			patched := append([]byte(nil), chunk.payload...)
+			patched[0] |= 0x02 | 0x08 | 0x04 | 0x20
+			out = appendRIFFChunk(out, chunk.fourcc, patched)
+			out = appendRIFFChunk(out, [4]byte{'I', 'C', 'C', 'P'}, icc)
+			out = appendRIFFChunk(out, [4]byte{'E', 'X', 'I', 'F'}, []byte("Exif\x00\x00GPS"))
+			out = appendRIFFChunk(out, [4]byte{'X', 'M', 'P', ' '}, []byte("<xmp/>gps"))
+		} else {
+			out = appendRIFFChunk(out, chunk.fourcc, chunk.payload)
+		}
+	}
+	binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
+	return out
+}
+
+func readAnimatedWebPFixture(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/animated.webp")
+	if err != nil {
+		t.Fatalf("read animated webp fixture: %v", err)
+	}
+	return data
+}
+
+func TestAnimatedWebPDetectionSanitizeAndTransforms(t *testing.T) {
+	base := readAnimatedWebPFixture(t)
+	info := detectAnimation(base)
+	if !info.animated || info.frames != 4 || info.format != WebP || info.width != 32 || info.height != 24 {
+		t.Fatalf("detection = %+v, want animated 32x24 WebP with 4 frames", info)
+	}
+
+	icc := []byte("SFICC-animated-webp-profile")
+	withMeta := webpWithMetadata(base, icc)
+	if got := sanitizeAnimatedWebP(withMeta, false); bytes.Contains(got, []byte("EXIF")) ||
+		bytes.Contains(got, []byte("XMP ")) || bytes.Contains(got, []byte("GPS")) {
+		t.Fatal("sanitize should strip EXIF/XMP/GPS")
+	} else if !bytes.Contains(got, []byte("ICCP")) {
+		t.Fatal("ICC should be kept by default")
+	}
+	stripped := sanitizeAnimatedWebP(withMeta, true)
+	if bytes.Contains(stripped, []byte("ICCP")) {
+		t.Fatal("stripICC should remove ICCP")
+	}
+
+	// WebP -> GIF keeps every frame and resizes.
+	gifOut, err := transformAnimatedFrames(base, WebP, GIF, NewTransform().Width(16), DefaultMaxPixels, 200, 80)
+	if err != nil {
+		t.Fatalf("webp->gif: %v", err)
+	}
+	g, err := gif.DecodeAll(bytes.NewReader(gifOut))
+	if err != nil {
+		t.Fatalf("decode gif: %v", err)
+	}
+	if len(g.Image) != 4 || g.Image[0].Bounds().Dx() != 16 {
+		t.Fatalf("gif frames=%d width=%d, want 4x16", len(g.Image), g.Image[0].Bounds().Dx())
+	}
+
+	// WebP -> WebP keeps every frame.
+	webpOut, err := transformAnimatedFrames(base, WebP, WebP, NewTransform().Width(16), DefaultMaxPixels, 200, 80)
+	if err != nil {
+		t.Fatalf("webp->webp: %v", err)
+	}
+	w, err := webp.DecodeAll(bytes.NewReader(webpOut))
+	if err != nil {
+		t.Fatalf("decode webp: %v", err)
+	}
+	if len(w.Image) != 4 || w.Image[0].Bounds().Dx() != 16 {
+		t.Fatalf("webp frames=%d width=%d, want 4x16", len(w.Image), w.Image[0].Bounds().Dx())
+	}
+
+	// GIF -> WebP keeps every frame (item 6 parity).
+	gifSrc := makeAnimatedGIF(4, 32, 24)
+	fromGIF, err := transformAnimatedFrames(gifSrc, GIF, WebP, NewTransform().Width(16), DefaultMaxPixels, 200, 80)
+	if err != nil {
+		t.Fatalf("gif->webp: %v", err)
+	}
+	gw, err := webp.DecodeAll(bytes.NewReader(fromGIF))
+	if err != nil {
+		t.Fatalf("decode gif->webp: %v", err)
+	}
+	if len(gw.Image) != 4 || gw.Image[0].Bounds().Dx() != 16 {
+		t.Fatalf("gif->webp frames=%d width=%d, want 4x16", len(gw.Image), gw.Image[0].Bounds().Dx())
 	}
 }

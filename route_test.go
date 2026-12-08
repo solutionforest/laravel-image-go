@@ -10,6 +10,7 @@ import (
 	"image/gif"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -681,5 +682,152 @@ func TestAnimatedGIFRoutePassthroughAndFrameCap(t *testing.T) {
 	}
 	if rec := get(resize); rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("frame-cap GET = %d, want 422", rec.Code)
+	}
+}
+
+// injectWebPMetadata adds ICC, EXIF (GPS) and XMP chunks to the first VP8X-bearing WebP.
+func injectWebPMetadata(data, icc []byte) []byte {
+	var chunks [][2][]byte
+	pos := 12
+	for pos+8 <= len(data) {
+		fourcc := append([]byte(nil), data[pos:pos+4]...)
+		size := int(binaryLittleEndian(data[pos+4 : pos+8]))
+		start := pos + 8
+		chunks = append(chunks, [2][]byte{fourcc, data[start : start+size]})
+		pos = start + size + (size & 1)
+	}
+	push := func(out []byte, fourcc []byte, payload []byte) []byte {
+		out = append(out, fourcc...)
+		var s [4]byte
+		binaryPutUint32(s[:], uint32(len(payload)))
+		out = append(out, s[:]...)
+		out = append(out, payload...)
+		if len(payload)&1 == 1 {
+			out = append(out, 0)
+		}
+		return out
+	}
+	out := []byte("RIFF\x00\x00\x00\x00WEBP")
+	for _, chunk := range chunks {
+		if string(chunk[0]) == "VP8X" {
+			patched := append([]byte(nil), chunk[1]...)
+			patched[0] |= 0x02 | 0x08 | 0x04 | 0x20
+			out = push(out, chunk[0], patched)
+			out = push(out, []byte("ICCP"), icc)
+			out = push(out, []byte("EXIF"), []byte("Exif\x00\x00GPS"))
+			out = push(out, []byte("XMP "), []byte("<xmp/>gps"))
+		} else {
+			out = push(out, chunk[0], chunk[1])
+		}
+	}
+	binaryPutUint32(out[4:8], uint32(len(out)-8))
+	return out
+}
+
+func binaryLittleEndian(b []byte) uint32 {
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+
+func binaryPutUint32(dst []byte, v uint32) {
+	dst[0], dst[1], dst[2], dst[3] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
+}
+
+func TestAnimatedWebPRoutePassthroughFiltersAndFallsBack(t *testing.T) {
+	base, err := os.ReadFile("testdata/animated.webp")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	icc := []byte("SFICC-route-animated-webp")
+	webpBytes := injectWebPMetadata(base, icc)
+
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	ctx := app.Context(context.Background())
+	if putErr := storage.From(ctx).Put(ctx, "anim/sticker.webp", webpBytes); putErr != nil {
+		t.Fatalf("put animated webp: %v", putErr)
+	}
+	get := func(u string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+u, nil))
+		return rec
+	}
+	cached := func(etag, ext string) []byte {
+		key := strings.TrimSuffix(strings.TrimPrefix(etag, `W/"`), `"`)
+		data, getErr := storage.From(ctx).Get(ctx, ".image-cache/anim/sticker.webp/"+key+"."+ext)
+		if getErr != nil {
+			t.Fatalf("read %s cache: %v", ext, getErr)
+		}
+		return data
+	}
+	urlFor := func(tr image.Transform) string {
+		u, urlErr := image.URL(ctx, "anim/sticker.webp", tr)
+		if urlErr != nil {
+			t.Fatalf("url: %v", urlErr)
+		}
+		return u
+	}
+
+	// Identity pass-through keeps frames, drops EXIF/XMP, keeps ICC by default.
+	rec := get(urlFor(image.NewTransform()))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("identity = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	data := cached(rec.Header().Get("ETag"), "webp")
+	if bytes.Contains(data, []byte("EXIF")) || bytes.Contains(data, []byte("XMP ")) || bytes.Contains(data, []byte("GPS")) {
+		t.Fatal("pass-through should strip EXIF/XMP/GPS")
+	}
+	if !bytes.Contains(data, []byte("ICCP")) || !bytes.Contains(data, []byte("ANIM")) {
+		t.Fatal("passthrough should keep ICC and animation")
+	}
+
+	// icc=strip removes ICCP from the pass-through.
+	rec = get(urlFor(image.NewTransform().StripICC(true)))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("strip = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	data = cached(rec.Header().Get("ETag"), "webp")
+	if bytes.Contains(data, []byte("ICCP")) || bytes.Contains(data, []byte("EXIF")) {
+		t.Fatal("icc=strip should remove ICCP and still strip EXIF")
+	}
+
+	// Negotiated/defaulted output for an animated source falls back to animated GIF.
+	rec = get(urlFor(image.NewTransform().Width(16)))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+		t.Fatalf("resize = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	g, gifErr := gif.DecodeAll(bytes.NewReader(cached(rec.Header().Get("ETag"), "gif")))
+	if gifErr != nil {
+		t.Fatalf("decode fallback gif: %v", gifErr)
+	}
+	if len(g.Image) != 4 || g.Image[0].Bounds().Dx() != 16 {
+		t.Fatalf("fallback gif frames=%d width=%d, want 4x16", len(g.Image), g.Image[0].Bounds().Dx())
+	}
+
+	// anim=first flattens to a single frame.
+	rec = get(urlFor(image.NewTransform().Width(16).Format(image.GIF).FirstFrame()))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+		t.Fatalf("anim=first = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	flat, gifErr := gif.DecodeAll(bytes.NewReader(cached(rec.Header().Get("ETag"), "gif")))
+	if gifErr != nil {
+		t.Fatalf("decode flat gif: %v", gifErr)
+	}
+	if len(flat.Image) != 1 {
+		t.Fatalf("anim=first frames=%d, want 1", len(flat.Image))
 	}
 }

@@ -220,6 +220,15 @@ func (t Transform) Quality(q int) Transform {
 // OutputFormat returns the configured URL fm= setting, if any.
 func (t Transform) OutputFormat() OutputFormat { return t.format }
 
+// ExplicitFormat returns the fixed `fm=` format and whether one was explicitly requested
+// (`auto` and an absent `fm` report false).
+func (t Transform) ExplicitFormat() (Format, bool) {
+	if t.format == "" || t.format == FormatAuto {
+		return "", false
+	}
+	return Format(t.format), true
+}
+
 // OutputQuality returns the configured URL q= setting (0 if unset).
 func (t Transform) OutputQuality() int { return t.quality }
 
@@ -256,7 +265,7 @@ func (t Transform) IsIdentity() bool {
 		t.sharpen == 0 && t.contrast == 0 && t.brightness == 0 &&
 		(t.gammaHundredths == 0 || t.gammaHundredths == 100) &&
 		t.saturation == 0 && t.blur == 0 && t.pixelate == 0 && len(t.filters) == 0 &&
-		t.format == "" && t.quality == 0 && t.stripICCOverride == nil && !t.animFirst
+		t.format == "" && t.quality == 0 && !t.animFirst
 }
 
 // ExpiresAt sets the signed URL expiry as a unix timestamp (exp), or clears it when unix is 0.
@@ -348,8 +357,12 @@ func (t Transform) queryWith(includeExp bool) string {
 	if t.quality > 0 {
 		push("q", strconv.Itoa(t.quality))
 	}
-	if t.stripICCOverride != nil && *t.stripICCOverride {
-		push("icc", "strip")
+	if t.stripICCOverride != nil {
+		if *t.stripICCOverride {
+			push("icc", "strip")
+		} else {
+			push("icc", "keep")
+		}
 	}
 	if t.animFirst {
 		push("anim", "first")

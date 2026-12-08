@@ -489,7 +489,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			if mem != nil {
 				mem.put(cacheFile, cached)
 			}
-			return cached, nil
+			return derivativeResult{data: cached, format: outFormat, hash: keyHash}, nil
 		}
 
 		// Fetch the source first: I/O should not hold a CPU slot.
@@ -498,19 +498,50 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			return nil, mapStorageErr(getErr)
 		}
 
-		// Detect animation from the container header. An identity request for an animated source
-		// is served verbatim so stickers keep their frames (and metadata is not re-encoded).
+		// Detect animation from the container header and pick the effective format/path.
 		anim := detectAnimation(raw)
-		if anim.animated && transform.IsIdentity() && !stripICC && outFormat == anim.format {
-			if mem != nil {
-				mem.put(cacheFile, raw)
-			}
-			if putErr := cacheDisk.Put(workCtx, cacheFile, raw); putErr != nil {
-				return raw, nil
-			}
-			return raw, nil
-		}
+		serveFormat := outFormat
+		passthrough := false
+		animatedJob := false
 		if anim.animated {
+			if transform.IsIdentity() {
+				// Metadata is filtered below; the animated container (and its frames) is kept.
+				serveFormat = anim.format
+				passthrough = true
+			} else if !transform.IsFirstFrame() {
+				explicit, hasExplicit := transform.ExplicitFormat()
+				switch anim.format {
+				case GIF:
+					if hasExplicit {
+						if explicit != GIF && explicit != WebP {
+							return nil, newUnsupportedFormatError(fmt.Sprintf(
+								"animated gif cannot be encoded as %s; add anim=first to flatten it", explicit))
+						}
+						serveFormat = explicit
+					} else {
+						serveFormat = GIF
+					}
+				case WebP:
+					if hasExplicit {
+						if explicit != GIF && explicit != WebP {
+							return nil, newUnsupportedFormatError(fmt.Sprintf(
+								"animated webp cannot be encoded as %s; add anim=first to flatten it", explicit))
+						}
+						serveFormat = explicit
+					} else {
+						serveFormat = GIF
+					}
+				default:
+					return nil, newUnsupportedFormatError(fmt.Sprintf(
+						"animated %s is not supported; add anim=first to flatten it", anim.format))
+				}
+				animatedJob = true
+			}
+		}
+
+		// Reject over-budget animated sources before allocating per-frame buffers. Pass-through is
+		// exempt because it never decodes.
+		if animatedJob {
 			if anim.frames > m.cfg.MaxFrames {
 				return nil, newTooManyFramesError(anim.frames, m.cfg.MaxFrames)
 			}
@@ -520,6 +551,41 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 					return nil, newTooLargeError(anim.width, anim.height, m.cfg.MaxPixels)
 				}
 			}
+		}
+
+		// A negotiated/defaulted format changes for animation; recompute the cache key/file so
+		// bytes are stored and labelled under the real format.
+		serveHash := keyHash
+		targetFile := cacheFile
+		if serveFormat != outFormat {
+			serveHash = cacheHash(sourcePath, size, modUnix, &transform, serveFormat, outQuality, stripICC)
+			targetFile = fmt.Sprintf("%s/%s/%s.%s", cacheRoot, sourcePath, serveHash, serveFormat.Extension())
+			if mem != nil {
+				if cached, ok := mem.get(targetFile); ok {
+					return derivativeResult{data: cached, format: serveFormat, hash: serveHash}, nil
+				}
+			}
+			if cached, cacheErr := cacheDisk.GetWithLimit(workCtx, targetFile, maxSourceBytes); cacheErr == nil {
+				if mem != nil {
+					mem.put(targetFile, cached)
+				}
+				return derivativeResult{data: cached, format: serveFormat, hash: serveHash}, nil
+			}
+		}
+
+		if passthrough {
+			data := raw
+			if anim.format == WebP {
+				data = sanitizeAnimatedWebP(raw, stripICC)
+			}
+			if mem != nil {
+				mem.put(targetFile, data)
+			}
+			// Best-effort cache write; serving the image must still succeed if caching fails.
+			if putErr := cacheDisk.Put(workCtx, targetFile, data); putErr != nil {
+				return derivativeResult{data: data, format: serveFormat, hash: serveHash}, nil
+			}
+			return derivativeResult{data: data, format: serveFormat, hash: serveHash}, nil
 		}
 
 		// Bound CPU concurrency to GOMAXPROCS only around decode/transform/encode.
@@ -533,12 +599,11 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 
 		var encoded []byte
 		var encErr error
-		if anim.animated && !transform.IsFirstFrame() {
-			if anim.format == GIF && outFormat == GIF {
+		if animatedJob {
+			if anim.format == GIF && serveFormat == GIF {
 				encoded, encErr = transformAnimatedGIF(raw, transform, m.cfg.MaxPixels, m.cfg.MaxFrames)
 			} else {
-				encErr = newUnsupportedFormatError(fmt.Sprintf(
-					"animated %s cannot be re-encoded as %s; add anim=first to flatten it", anim.format, outFormat))
+				encoded, encErr = transformAnimatedFrames(raw, anim.format, serveFormat, transform, m.cfg.MaxPixels, m.cfg.MaxFrames, outQuality)
 			}
 		} else {
 			img, decErr := m.Decode(raw)
@@ -552,29 +617,37 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			if stripICC {
 				processed.StripICC()
 			}
-			encoded, encErr = processed.Encode(outFormat, outQuality)
+			encoded, encErr = processed.Encode(serveFormat, outQuality)
 		}
 		if encErr != nil {
 			return nil, encErr
 		}
 		if mem != nil {
-			mem.put(cacheFile, encoded)
+			mem.put(targetFile, encoded)
 		}
 		// Best-effort cache write; serving the transformed image must still succeed if caching fails.
-		if putErr := cacheDisk.Put(workCtx, cacheFile, encoded); putErr != nil {
-			return encoded, nil
+		if putErr := cacheDisk.Put(workCtx, targetFile, encoded); putErr != nil {
+			return derivativeResult{data: encoded, format: serveFormat, hash: serveHash}, nil
 		}
-		return encoded, nil
+		return derivativeResult{data: encoded, format: serveFormat, hash: serveHash}, nil
 	})
 	if flightErr != nil {
 		return web.Fail(flightErr)
 	}
 
-	data, ok := val.([]byte)
+	result, ok := val.(derivativeResult)
 	if !ok {
 		return web.Fail(ErrEncode)
 	}
-	return m.buildResponse(data, outFormat, etag, varyAccept, maxAge)
+	return m.buildResponse(result.data, result.format, `W/"`+result.hash+`"`, varyAccept, maxAge)
+}
+
+// derivativeResult is the encoded derivative plus the effective format and cache key it was
+// stored under (which can differ from the requested format for animation fallbacks).
+type derivativeResult struct {
+	data   []byte
+	format Format
+	hash   string
 }
 
 func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool, maxAge int) *web.Response {

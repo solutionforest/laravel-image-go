@@ -262,6 +262,9 @@ func embedWebPICC(webp, icc []byte) []byte {
 		return webp
 	}
 	flags |= 0x20 // ICC profile present
+	if webpHasAlpha(chunks) {
+		flags |= 0x10 // now that VP8X wraps the image, advertise alpha
+	}
 
 	vp8x := make([]byte, 10)
 	vp8x[0] = flags
@@ -311,6 +314,77 @@ func appendRIFFChunk(dst []byte, fourcc [4]byte, payload []byte) []byte {
 		dst = append(dst, 0)
 	}
 	return dst
+}
+
+// webpHasAlpha reports whether the image carries an alpha channel (an `ALPH` chunk or the VP8L
+// alpha bit), so a promoted VP8X advertises it to decoders.
+func webpHasAlpha(chunks []riffChunk) bool {
+	for _, chunk := range chunks {
+		switch string(chunk.fourcc[:]) {
+		case "ALPH":
+			return true
+		case "VP8L":
+			if len(chunk.payload) >= 5 && chunk.payload[0] == 0x2F {
+				bits := binary.LittleEndian.Uint32(chunk.payload[1:5])
+				if (bits>>28)&1 == 1 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// sanitizeAnimatedWebP strips EXIF/XMP chunks (always) and the ICC profile (stripICC), updating
+// VP8X flags and the RIFF size. Non-WebP input is returned unchanged.
+func sanitizeAnimatedWebP(data []byte, stripICC bool) []byte {
+	if len(data) < 12 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
+		return data
+	}
+	chunks, ok := parseRIFFChunks(data)
+	if !ok {
+		return data
+	}
+	hasMetadata := false
+	hasICC := false
+	for _, chunk := range chunks {
+		switch string(chunk.fourcc[:]) {
+		case "EXIF", "XMP ":
+			hasMetadata = true
+		case "ICCP":
+			hasICC = true
+		}
+	}
+	if !hasMetadata && (!stripICC || !hasICC) {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	out = append(out, []byte("RIFF\x00\x00\x00\x00WEBP")...)
+	for _, chunk := range chunks {
+		switch string(chunk.fourcc[:]) {
+		case "EXIF", "XMP ":
+			continue
+		case "ICCP":
+			if stripICC {
+				continue
+			}
+			out = appendRIFFChunk(out, chunk.fourcc, chunk.payload)
+		case "VP8X":
+			patched := append([]byte(nil), chunk.payload...)
+			if len(patched) > 0 {
+				patched[0] &^= 0x08 // EXIF
+				patched[0] &^= 0x04 // XMP
+				if stripICC {
+					patched[0] &^= 0x20 // ICC
+				}
+			}
+			out = appendRIFFChunk(out, chunk.fourcc, patched)
+		default:
+			out = appendRIFFChunk(out, chunk.fourcc, chunk.payload)
+		}
+	}
+	binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
+	return out
 }
 
 // webpCanvas derives canvas dimensions from a VP8L or VP8 image chunk.
