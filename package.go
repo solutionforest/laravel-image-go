@@ -501,7 +501,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		// Detect animation from the container header. An identity request for an animated source
 		// is served verbatim so stickers keep their frames (and metadata is not re-encoded).
 		anim := detectAnimation(raw)
-		if anim.animated && transform.IsIdentity() && !stripICC {
+		if anim.animated && transform.IsIdentity() && !stripICC && outFormat == anim.format {
 			if mem != nil {
 				mem.put(cacheFile, raw)
 			}
