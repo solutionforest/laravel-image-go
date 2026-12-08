@@ -860,8 +860,61 @@ func scaledSize(srcW, srcH, maxW, maxH int, allowUpscale bool) (dstW, dstH int) 
 }
 
 func resizeNRGBA(src *stdimage.NRGBA, dstW, dstH int) *stdimage.NRGBA {
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	if dstW <= 0 || dstH <= 0 {
+		return stdimage.NewNRGBA(stdimage.Rect(0, 0, max(1, dstW), max(1, dstH)))
+	}
+	// Shrink-on-load: for large integer downscales, box-reduce by the largest integer factor
+	// first (parallel area average), then let Catmull-Rom finish the remainder. This mirrors
+	// libvips `shrink` + `reduce` and avoids resampling every source pixel with a wide kernel.
+	if sw >= dstW*2 && sh >= dstH*2 {
+		factor := min(sw/dstW, sh/dstH)
+		if factor >= 2 {
+			reduced := boxReduceNRGBA(src, factor)
+			reducedW, reducedH := reduced.Bounds().Dx(), reduced.Bounds().Dy()
+			if reducedW == dstW && reducedH == dstH {
+				return reduced
+			}
+			dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dstW, dstH))
+			draw.CatmullRom.Scale(dst, dst.Bounds(), reduced, reduced.Bounds(), draw.Over, nil)
+			return dst
+		}
+	}
 	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dstW, dstH))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	return dst
+}
+
+// boxReduceNRGBA area-averages src by an integer factor `f`, truncating any remainder.
+func boxReduceNRGBA(src *stdimage.NRGBA, f int) *stdimage.NRGBA {
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	dw, dh := sw/f, sh/f
+	dst := stdimage.NewNRGBA(stdimage.Rect(0, 0, dw, dh))
+	area := uint32(f * f)
+	parallelRows(dh, func(y0, y1 int) {
+		for dy := y0; dy < y1; dy++ {
+			baseY := dy * f
+			for dx := range dw {
+				baseX := dx * f
+				var rs, gs, bs, as uint32
+				for yy := range f {
+					row := (baseY+yy)*src.Stride + baseX*4
+					for xx := range f {
+						o := row + xx*4
+						rs += uint32(src.Pix[o])
+						gs += uint32(src.Pix[o+1])
+						bs += uint32(src.Pix[o+2])
+						as += uint32(src.Pix[o+3])
+					}
+				}
+				do := dy*dst.Stride + dx*4
+				dst.Pix[do] = uint8(rs / area)
+				dst.Pix[do+1] = uint8(gs / area)
+				dst.Pix[do+2] = uint8(bs / area)
+				dst.Pix[do+3] = uint8(as / area)
+			}
+		}
+	})
 	return dst
 }
 

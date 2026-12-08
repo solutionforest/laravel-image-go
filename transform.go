@@ -698,15 +698,21 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 		bg = *t.background
 	}
 
+	// Right-angle rotations commute with resizing (the output geometry is unchanged when the
+	// target width/height are swapped for 90/270), so they run after the resize on the much
+	// smaller image. Arbitrary angles expand the canvas, so they stay before the resize.
+	rightAngle := t.rotate == 0 || t.rotate == 90 || t.rotate == 180 || t.rotate == 270
+	swapDims := t.rotate == 90 || t.rotate == 270
+
 	// 1. Explicit pre-resize crop
 	if t.crop != nil {
 		img.Crop(t.crop.Width, t.crop.Height, t.crop.X, t.crop.Y)
 	}
-	// 2. Rotate & flip
-	if t.rotate != 0 {
+	// 2a. Arbitrary rotation & flips happen before the resize (canvas grows with the angle).
+	if !rightAngle && t.rotate != 0 {
 		img.Rotate(t.rotate, bg)
 	}
-	if t.flip != "" {
+	if !rightAngle && t.flip != "" {
 		img.Flip(t.flip)
 	}
 
@@ -714,6 +720,9 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 	dpr := max(1, t.dpr)
 	targetW := t.width * dpr
 	targetH := t.height * dpr
+	if swapDims {
+		targetW, targetH = targetH, targetW
+	}
 	if targetW > 0 || targetH > 0 {
 		outW, outH := t.outputDimensions(img.Width(), img.Height(), targetW, targetH)
 		if maxPixels > 0 && uint64(outW)*uint64(outH) > maxPixels {
@@ -735,6 +744,14 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 		case FitContain:
 			img.ContainAt(outW, outH, t.position, bg)
 		}
+	}
+
+	// 3b. Right-angle rotation & flips run on the resized pixels.
+	if rightAngle && t.rotate != 0 {
+		img.Rotate(t.rotate, bg)
+	}
+	if rightAngle && t.flip != "" {
+		img.Flip(t.flip)
 	}
 
 	// 4. Adjustments & Filters

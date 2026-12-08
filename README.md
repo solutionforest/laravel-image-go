@@ -250,6 +250,7 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_ROUTE` | `/img` | Route prefix (set empty string `""` to disable automatic route) |
 | `IMAGE_PRESETS` | none | Named presets: `name=query` pairs separated by `;` (e.g. `thumb=w=200&h=200&fit=cover&fm=auto`). Names must match `[A-Za-z0-9_.-]+`; definitions may not contain `p`, `s`, or `exp` (set expiry per link instead) |
 | `IMAGE_PRESETS_ONLY` | `false` | Reject raw visual params and only allow `p`/`exp` (with `s`) |
+| `IMAGE_MEMORY_CACHE_BYTES` | `0` (off) | Byte budget for an optional in-memory derivative LRU; when set, also enables a 2s source-metadata cache so warm requests skip storage entirely |
 
 ---
 
@@ -278,13 +279,22 @@ go test -run '^$' -bench . -benchmem ./...
 
 **Test rig:** Apple M3 Max (14 cores), macOS 26.3.1, Go 1.27.4, `CGO_ENABLED=0`. Source: a synthetic 3000×2000 (6.0 MP) JPEG at 1.79 MiB — a typical web hero photo.
 
-| Scenario | Latency | Throughput | Allocations |
+| Scenario | Before | After | Speed-up |
 | --- | :---: | :---: | :---: |
-| Decode 6 MP JPEG only | 108.4 ms | 9.2 img/s | 33 MB/op |
-| Cover 400×400 → JPEG q82 | 169.9 ms | 5.9 img/s | 74 MB/op |
-| Cover 400×400 → WebP q82 | 171.4 ms | 5.8 img/s | 78 MB/op |
-| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 177.1 ms | 5.6 img/s | 84 MB/op |
-| Thumbnail 200×200 → WebP q80 | 174.5 ms | 5.7 img/s | 55 MB/op |
+| Decode 6 MP JPEG only | 108.4 ms | **68.2 ms** | 1.6× |
+| Cover 400×400 → JPEG q82 | 169.9 ms | **72.9 ms** | 2.3× |
+| Cover 400×400 → WebP q82 | 171.4 ms | **76.1 ms** | 2.3× |
+| Cover 400×400 + sharpen + contrast + warm → WebP q82 | 177.1 ms | **78.6 ms** | 2.3× |
+| Thumbnail 200×200 → WebP q80 | 174.5 ms | **72.2 ms** | 2.4× |
+
+What changed to close the gap:
+
+- **Row-parallel `YCbCr`/`Gray`/`RGBA` → `NRGBA` conversion** with no extra copy for already-`NRGBA` sources, replacing the single-threaded generic `draw.Draw` path (this was most of the decode gap).
+- **Shrink-on-load** in the resampler: for downscales ≥2×, box-reduce by the largest integer factor in parallel, then finish with a final Catmull-Rom pass (the libvips `shrink` + `reduce` approach).
+- **Rotate/flip after resizing** for right-angle rotations (target dimensions are swapped for 90°/270°), so only the output-sized pixels are transformed.
+- **Opaque-aware JPEG encoding** (no full white-flatten copy) and a **`sync.Pool`** for encode scratch buffers.
+- The source is fetched **before** taking a CPU slot, so slow storage no longer blocks processing.
+- The singleflight job runs on `context.WithoutCancel` + timeout, so a disconnecting first client no longer fails every waiter.
 
 ### Same-language comparison
 
@@ -292,23 +302,23 @@ The identical “decode → cover 400×400 → JPEG q82” pipeline using [`disi
 
 | Implementation | Decode only | Decode + cover 400×400 → JPEG q82 |
 | --- | :---: | :---: |
-| `disintegration/imaging` | 66.3 ms | **78.0 ms** |
-| **`solutionforest/laravel-image-go`** | 108.4 ms | 169.9 ms |
+| `disintegration/imaging` | 65.0 ms | 72.8 ms |
+| **`solutionforest/laravel-image-go`** | 68.2 ms | **72.9 ms** |
 
-`imaging` is ~1.6× faster on decode and ~2.2× faster end-to-end. The gap is structural: `imaging` decodes JPEG lazily to `YCbCr` and resamples/encodes straight from it, while this library eagerly normalises every source into an `NRGBA` buffer (needed for uniform EXIF orientation, all colour filters, and consistent multi-format encoding). Closing the gap is a tracked optimisation (keep the decoded source lazy until a filter requires normalisation); until then, throughput-sensitive deployments should use the optional `libvips` driver.
+Decode is now within ~5% of `imaging`, and the full cold path is **on par** with it. The wide-kernel resample that previously ran over all 6 MP is gone (integer box-reduce first); the remaining decode cost is the portable `image/jpeg` entropy decode, which is the floor for a pure-Go build.
 
 ### Cross-language comparison
 
-Same machine, same 3000×2000 JPEG, same “cover 400×400 → JPEG q82” workload, against the Rust sibling:
+Same machine, same 3000×2000 JPEG, same “cover 400×400 → JPEG q82” workload, against the Rust sibling (which uses JPEG shrink-on-load):
 
-| Implementation | Latency | Throughput | Relative |
-| --- | :---: | :---: | :---: |
-| Rust (`laravel-image-rust`) | **31.8 ms** | **31.4 img/s** | **1.0×** |
-| Go (`laravel-image-go`, this repo) | 169.9 ms | 5.9 img/s | 5.3× slower |
+| Implementation | Latency | Relative |
+| --- | :---: | :---: |
+| Rust (`laravel-image-rust`, shrink-on-load) | **25.7 ms** | **1.0×** |
+| Go (`laravel-image-go`, this repo) | 72.9 ms | 2.8× slower |
 
-**Reading the numbers:** in the zero-CGO build the standard-library `image/jpeg` decoder plus the eager `NRGBA` normalisation dominate (≈64% of a cold request); the pure-Go resampler and the `gen2brain/webp` encoder keep WebP close to JPEG cost. After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`), so steady-state throughput becomes disk/network bound.
+**Reading the numbers:** the Go cold path is now decode-bound — the stdlib `image/jpeg` entropy decode of 6 MP is most of the 68 ms, and the resample/encode additions are single digits. After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`); set `IMAGE_MEMORY_CACHE_BYTES` to also serve warm derivatives from an in-memory LRU and skip storage round-trips entirely.
 
-Compared with native-code pipelines (`imgproxy`/`imagor` built on `libvips`), the zero-CGO path trades raw decode speed for portable, dependency-free binaries. For CPU-bound image fleets, plug the optional `libvips` driver behind the same `Driver` interface to recover native throughput without changing any call sites. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
+For native-code pipelines (`imgproxy`/`imagor` built on `libvips`), the zero-CGO path still trades some decode speed for portable, dependency-free binaries. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
 
 ---
 

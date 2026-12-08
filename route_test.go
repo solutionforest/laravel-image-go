@@ -1,10 +1,13 @@
 package image_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	stdimage "image"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -411,5 +414,178 @@ func TestValidatePresetsRejectsUnsafeDefinitions(t *testing.T) {
 	}
 	if _, err := image.ParsePresets("bad name=w=1"); err == nil {
 		t.Fatal("ParsePresets accepted an unsafe name")
+	}
+}
+
+// blockingDriver blocks inside Decode until its release channel is closed, so a test can hold
+// the CPU semaphore slots and cancel a request at a precise point.
+type blockingDriver struct {
+	inner   image.Driver
+	started chan struct{}
+	release chan struct{}
+}
+
+func (d *blockingDriver) Dimensions(data []byte) (int, int, image.Format, error) {
+	return d.inner.Dimensions(data)
+}
+
+func (d *blockingDriver) Decode(data []byte, maxPixels uint64) (*image.DecodedImage, error) {
+	d.started <- struct{}{}
+	<-d.release
+	return d.inner.Decode(data, maxPixels)
+}
+
+func (d *blockingDriver) Encode(img *stdimage.NRGBA, format image.Format, quality int) ([]byte, error) {
+	return d.inner.Encode(img, format, quality)
+}
+
+// TestConcurrentWaitersSurviveLeaderCancellation reproduces the singleflight bug where the shared
+// job inherited the leader's request context: once the leader's client disconnects, every waiter
+// failed. The shared work now runs on a detached context, so waiters still receive a result.
+func TestConcurrentWaitersSurviveLeaderCancellation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	driver := &blockingDriver{
+		inner:   image.PureGoDriver{},
+		started: make(chan struct{}, 256),
+		release: make(chan struct{}),
+	}
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+		cfg.Driver = driver
+	})
+
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	baseCtx := app.Context(context.Background())
+	seed, err := image.NewCanvasWithColor(200, 200, image.RGB(60, 120, 220)).ToPNG().Bytes()
+	if err != nil {
+		t.Fatalf("encode seed: %v", err)
+	}
+	if putErr := storage.From(baseCtx).Put(baseCtx, "photos/hero.png", seed); putErr != nil {
+		t.Fatalf("put seed: %v", putErr)
+	}
+
+	// Saturate every CPU semaphore slot with distinct derivatives that block inside Decode.
+	slots := runtime.GOMAXPROCS(0)
+	var satWG sync.WaitGroup
+	for i := range slots {
+		url, urlErr := image.URL(baseCtx, "photos/hero.png", image.NewTransform().Width(20+i))
+		if urlErr != nil {
+			t.Fatalf("saturator URL: %v", urlErr)
+		}
+		satWG.Add(1)
+		go func(u string) {
+			defer satWG.Done()
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, httptest.NewRequestWithContext(baseCtx, http.MethodGet, "http://localhost"+u, nil))
+		}(url)
+	}
+	for range slots {
+		<-driver.started
+	}
+
+	// The leader's derivative cannot get a CPU slot yet; cancel its request while it waits.
+	leaderURL, err := image.URL(baseCtx, "photos/hero.png", image.NewTransform().Width(300).Height(300).Fit(image.FitCover))
+	if err != nil {
+		t.Fatalf("leader URL: %v", err)
+	}
+	leaderCtx, cancelLeader := context.WithCancel(baseCtx)
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequestWithContext(leaderCtx, http.MethodGet, "http://localhost"+leaderURL, nil))
+	}()
+	// Waiters arrive and join the leader's in-flight job while it waits for a CPU slot.
+	time.Sleep(50 * time.Millisecond) // let the leader become the singleflight leader
+	waiters := 4
+	var wg sync.WaitGroup
+	for range waiters {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, httptest.NewRequestWithContext(baseCtx, http.MethodGet, "http://localhost"+leaderURL, nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("waiter GET = %d, want 200", rec.Code)
+			}
+		})
+	}
+	time.Sleep(100 * time.Millisecond) // let the waiters block inside singleflight
+
+	// Now cancel the leader's request. With a leader-bound context every waiter fails; the
+	// detached context lets the shared job finish and serve all waiters.
+	cancelLeader()
+
+	close(driver.release) // release the saturators; the leader then gets a slot and completes
+	<-leaderDone
+	wg.Wait()
+	satWG.Wait()
+}
+
+// TestMemoryCacheServesWarmDerivative verifies IMAGE_MEMORY_CACHE_BYTES wiring: once a derivative
+// is warm in memory it is served without touching the cache disk again.
+func TestMemoryCacheServesWarmDerivative(t *testing.T) {
+	t.Chdir(t.TempDir())
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+		cfg.MemCacheBytes = 4 << 20
+	})
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	ctx := app.Context(context.Background())
+	seed, err := image.NewCanvasWithColor(120, 90, image.RGB(20, 160, 90)).ToPNG().Bytes()
+	if err != nil {
+		t.Fatalf("encode seed: %v", err)
+	}
+	if putErr := storage.From(ctx).Put(ctx, "photos/warm.png", seed); putErr != nil {
+		t.Fatalf("put seed: %v", putErr)
+	}
+
+	url, err := image.URL(ctx, "photos/warm.png", image.NewTransform().Width(50).Height(50).Fit(image.FitCover).Format(image.PNG))
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	rec1 := httptest.NewRecorder()
+	app.ServeHTTP(rec1, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+url, nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first GET = %d", rec1.Code)
+	}
+	body1 := rec1.Body.Bytes()
+
+	// Delete every cached derivative on disk; the warm in-memory entry must still serve.
+	if clearErr := image.From(ctx).ClearCache(ctx, ""); clearErr != nil {
+		t.Fatalf("ClearCache: %v", clearErr)
+	}
+
+	rec2 := httptest.NewRecorder()
+	app.ServeHTTP(rec2, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+url, nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("warm GET = %d", rec2.Code)
+	}
+	if !bytes.Equal(body1, rec2.Body.Bytes()) {
+		t.Fatal("warm response differs from cold response")
 	}
 }
