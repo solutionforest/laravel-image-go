@@ -17,15 +17,17 @@ type negotiationFile struct {
 }
 
 type negotiationCase struct {
-	Name     string `json:"name"`
-	Accept   string `json:"accept"`
-	Fallback string `json:"fallback"`
-	Expected string `json:"expected"`
+	Name      string `json:"name"`
+	Accept    string `json:"accept"`
+	Fallback  string `json:"fallback"`
+	SourceICC string `json:"source_icc"`
+	StripICC  bool   `json:"strip_icc"`
+	Expected  string `json:"expected"`
 }
 
 // TestMatchesSharedFormatNegotiationVectors is the cross-language contract for `fm=auto`:
-// Rust and Go must pick the same format for the same Accept header. The vector file is
-// committed identically in both repositories.
+// Rust and Go must pick the same format for the same Accept header and source ICC profile. The
+// vector file is committed identically in both repositories.
 func TestMatchesSharedFormatNegotiationVectors(t *testing.T) {
 	var file negotiationFile
 	if err := json.Unmarshal(formatNegotiationJSON, &file); err != nil {
@@ -45,11 +47,21 @@ func TestMatchesSharedFormatNegotiationVectors(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse expected %q: %v", c.Expected, err)
 			}
-			if got := image.NegotiateAccept(c.Accept, fallback); got != want {
-				t.Fatalf("NegotiateAccept(%q, %s) = %s, want %s", c.Accept, c.Fallback, got, want)
+			sourceICC, err := image.ParseSourceICC(c.SourceICC)
+			if err != nil {
+				t.Fatalf("parse source_icc %q: %v", c.SourceICC, err)
 			}
-			if got := image.FormatAuto.Resolve(c.Accept, fallback); got != want {
-				t.Fatalf("FormatAuto.Resolve(%q, %s) = %s, want %s", c.Accept, c.Fallback, got, want)
+			if got := image.NegotiateAcceptWithICC(c.Accept, fallback, sourceICC, !c.StripICC); got != want {
+				t.Fatalf("NegotiateAcceptWithICC(%q, %s, %s) = %s, want %s", c.Accept, c.Fallback, c.SourceICC, got, want)
+			}
+			// Plain negotiation stays the source of truth when no ICC fallback applies.
+			if sourceICC == image.SourceICCNone && !c.StripICC {
+				if got := image.NegotiateAccept(c.Accept, fallback); got != want {
+					t.Fatalf("NegotiateAccept(%q, %s) = %s, want %s", c.Accept, c.Fallback, got, want)
+				}
+				if got := image.FormatAuto.Resolve(c.Accept, fallback); got != want {
+					t.Fatalf("FormatAuto.Resolve(%q, %s) = %s, want %s", c.Accept, c.Fallback, got, want)
+				}
 			}
 		})
 	}

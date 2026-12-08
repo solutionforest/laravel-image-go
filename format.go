@@ -154,6 +154,51 @@ func NegotiateAccept(accept string, fallback Format) Format {
 	}
 }
 
+// NegotiateAcceptWithICC negotiates like NegotiateAccept, then avoids AVIF when the source carries
+// a non-sRGB ICC profile and profiles are being kept (the AVIF encoders cannot embed ICC).
+//
+// AVIF falls back to WebP when the client accepts it, otherwise to fallback (never AVIF, which
+// would keep dropping the profile).
+func NegotiateAcceptWithICC(accept string, fallback Format, sourceICC SourceICC, keepICC bool) Format {
+	return applyICCFallback(NegotiateAccept(accept, fallback), accept, fallback, sourceICC, keepICC)
+}
+
+// applyICCFallback applies the ICC-safety fallback to an already resolved format.
+func applyICCFallback(selected Format, accept string, fallback Format, sourceICC SourceICC, keepICC bool) Format {
+	if selected != AVIF || !keepICC || sourceICC != SourceICCNonSRGB {
+		return selected
+	}
+	if acceptsMedia(accept, "image/webp") {
+		return WebP
+	}
+	if fallback != AVIF {
+		return fallback
+	}
+	return WebP
+}
+
+// acceptsMedia reports whether mime appears in an Accept header with a non-zero quality weight.
+func acceptsMedia(accept, mime string) bool {
+	for entry := range strings.SplitSeq(accept, ",") {
+		parts := strings.Split(entry, ";")
+		if !strings.EqualFold(strings.TrimSpace(parts[0]), mime) {
+			continue
+		}
+		zeroQ := false
+		for _, param := range parts[1:] {
+			if qStr, ok := cutQParam(strings.TrimSpace(param)); ok {
+				if q, err := strconv.ParseFloat(qStr, 64); err == nil && q <= 0 {
+					zeroQ = true
+				}
+			}
+		}
+		if !zeroQ {
+			return true
+		}
+	}
+	return false
+}
+
 func cutQParam(param string) (string, bool) {
 	if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
 		return strings.TrimSpace(param[2:]), true
