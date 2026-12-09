@@ -60,6 +60,7 @@ func serveGo(t *testing.T, app *laravel.App, ctx context.Context, rawURL string,
 func srgbICC() []byte {
 	text := []byte("sRGB IEC61966-2.1")
 	header := make([]byte, 128)
+	copy(header[16:20], "RGB ") // data colour space signature
 	out := make([]byte, 0, 256)
 	out = append(out, header...)
 	var tagCount [4]byte

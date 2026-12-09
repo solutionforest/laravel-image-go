@@ -33,10 +33,34 @@ func ParseSourceICC(s string) (SourceICC, error) {
 	}
 }
 
+// isRGBProfile reports whether profile is an ICC profile whose data colour space is RGB.
+//
+// The data colour space signature lives at bytes 16..20 of the ICC header (ISO 15076-1). Only
+// "RGB " profiles describe RGB pixels; "CMYK", "GRAY" etc. do not, so they must never be
+// re-embedded into the RGB/RGBA output we encode.
+func isRGBProfile(profile []byte) bool {
+	return len(profile) >= 20 && string(profile[16:20]) == "RGB "
+}
+
+// rgbOnlyICC drops an embedded ICC profile that does not describe RGB data.
+//
+// Decoding always converts pixels to RGB/RGBA, so a non-RGB profile (such as the CMYK profile of
+// a CMYK JPEG) would no longer match the pixels after conversion.
+func rgbOnlyICC(profile []byte) []byte {
+	if !isRGBProfile(profile) {
+		return nil
+	}
+	return profile
+}
+
 // ClassifyICC classifies an embedded ICC profile: a `desc`/`mluc` description containing `sRGB`
-// is sRGB, an absent profile is SourceICCNone, and anything else is SourceICCNonSRGB.
+// is sRGB, an absent or non-RGB profile is SourceICCNone, and anything else is SourceICCNonSRGB.
+//
+// Non-RGB profiles are stripped on decode, so they must classify as SourceICCNone rather than
+// SourceICCNonSRGB; otherwise fm=auto would needlessly fall back from AVIF to WebP for a profile
+// that is never written to the output.
 func ClassifyICC(profile []byte) SourceICC {
-	if len(profile) == 0 {
+	if !isRGBProfile(profile) {
 		return SourceICCNone
 	}
 	if strings.Contains(strings.ToLower(ICCDescription(profile)), "srgb") {
