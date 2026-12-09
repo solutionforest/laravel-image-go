@@ -313,3 +313,56 @@ func TestVipsRouteEndToEnd(t *testing.T) {
 		t.Fatalf("response dimensions = %dx%d, want 200x200", w, h)
 	}
 }
+
+// TestVipsDropsCMYKICCProfile mirrors the pure-driver CMYK assertions through the libvips
+// conformance suite: decode must strip the CMYK profile, and every re-encoded format must stay
+// profile-free while keeping the RGB pixels intact.
+func TestVipsDropsCMYKICCProfile(t *testing.T) {
+	driver, err := image.NewVipsDriver()
+	if err != nil {
+		t.Fatalf("NewVipsDriver: %v", err)
+	}
+	source, err := os.ReadFile("testdata/cmyk.jpg")
+	if err != nil {
+		t.Fatalf("read CMYK fixture: %v", err)
+	}
+
+	decoded, err := driver.Decode(source, 10_000_000)
+	if err != nil {
+		t.Fatalf("vips decode CMYK JPEG: %v", err)
+	}
+	if len(decoded.ICCProfile) != 0 {
+		t.Fatal("vips driver must drop the CMYK ICC profile on decode")
+	}
+
+	cases := []struct {
+		name   string
+		format image.Format
+		marker []byte
+	}{
+		{"jpeg", image.JPEG, []byte("ICC_PROFILE")},
+		{"png", image.PNG, []byte("iCCP")},
+		{"webp", image.WebP, []byte("ICCP")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := driver.Encode(decoded.NRGBA, tc.format, 85)
+			if err != nil {
+				t.Fatalf("vips encode %s: %v", tc.name, err)
+			}
+			if bytes.Contains(out, tc.marker) {
+				t.Fatalf("vips %s output must not carry an ICC profile", tc.name)
+			}
+			roundTrip, err := image.FromBytes(out)
+			if err != nil {
+				t.Fatalf("decode vips %s output: %v", tc.name, err)
+			}
+			if len(roundTrip.ICCProfile()) != 0 {
+				t.Fatalf("vips %s output must not carry an ICC profile", tc.name)
+			}
+			if got := psnr(decoded.NRGBA, roundTrip.NRGBA()); got < 25 {
+				t.Fatalf("vips %s output PSNR = %.1f dB, want >= 25 dB", tc.name, got)
+			}
+		})
+	}
+}

@@ -129,7 +129,7 @@ func (d PureGoDriver) Decode(data []byte, maxPixels uint64) (*DecodedImage, erro
 		}
 	}
 
-	return &DecodedImage{NRGBA: nrgba, Format: format, ICCProfile: readICCProfile(data, format)}, nil
+	return &DecodedImage{NRGBA: nrgba, Format: format, ICCProfile: rgbOnlyICC(readICCProfile(data, format))}, nil
 }
 
 // Encode encodes img to format using quality (1..100).

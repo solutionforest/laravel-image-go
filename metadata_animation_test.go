@@ -22,6 +22,9 @@ func syntheticICC() []byte {
 	for i := range 600 {
 		icc = append(icc, byte(i))
 	}
+	// Valid ICC header data colour space signature: pixels are decoded to RGB, so the profile
+	// must describe RGB data to be kept.
+	copy(icc[16:20], "RGB ")
 	return icc
 }
 

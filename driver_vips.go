@@ -155,7 +155,7 @@ func (d VipsDriver) decode(data []byte, maxPixels uint64, targetWidth, targetHei
 	if err != nil {
 		return nil, newDecodeError(fmt.Sprintf("could not convert decoded image: %v", err))
 	}
-	return &DecodedImage{NRGBA: nrgba, Format: format, ICCProfile: readICCProfile(data, format)}, nil
+	return &DecodedImage{NRGBA: nrgba, Format: format, ICCProfile: rgbOnlyICC(readICCProfile(data, format))}, nil
 }
 
 // loadVipsImage loads data through libvips. When a useful shrink hint is present it uses
