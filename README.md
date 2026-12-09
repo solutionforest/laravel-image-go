@@ -33,7 +33,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 
 ## Why This Library?
 
-Neither official `go.laravel.com` (v0.2) nor `laravel-rust` (v0.2) ships a first-party image manipulation package yet—Laravel's built-in `Illuminate\Image` is PHP-only and does not include a dynamic URL route or rich color filters.
+Neither official `go.laravel.com` (v0.3) nor `laravel-rust` (v0.3) ships a first-party image manipulation package yet—Laravel's built-in `Illuminate\Image` is PHP-only and does not include a dynamic URL route or rich color filters.
 
 | Capability | Laravel PHP `Image` | Community Go Packages | `solutionforest/laravel-image-go` |
 | --- | :---: | :---: | :---: |
