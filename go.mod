@@ -3,6 +3,7 @@ module github.com/solutionforest/laravel-image-go
 go 1.27.4
 
 require (
+	github.com/cshum/vipsgen v1.3.11
 	github.com/disintegration/imaging v1.6.2
 	github.com/gen2brain/avif v0.6.0
 	github.com/gen2brain/webp v0.6.4

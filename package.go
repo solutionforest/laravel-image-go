@@ -189,6 +189,22 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 	cfg.StripICC = env.Bool("IMAGE_STRIP_ICC", cfg.StripICC)
 	cfg.MaxFrames = env.Int("IMAGE_MAX_FRAMES", cfg.MaxFrames)
 
+	// Driver selection (IMAGE_DRIVER, default "pure"). The vips driver is only compiled in
+	// behind the `vips` build tag; selecting it without it fails here at boot instead of
+	// silently falling back to the pure driver.
+	switch driverName := strings.ToLower(strings.TrimSpace(env.String("IMAGE_DRIVER", "pure"))); driverName {
+	case "", "pure":
+		cfg.Driver = PureGoDriver{}
+	case "vips":
+		driver, driverErr := NewVipsDriver()
+		if driverErr != nil {
+			return driverErr
+		}
+		cfg.Driver = driver
+	default:
+		return fmt.Errorf("image: IMAGE_DRIVER must be \"pure\" or \"vips\", got %q", driverName)
+	}
+
 	for _, fn := range m.configure {
 		if fn != nil {
 			fn(&cfg)
@@ -321,6 +337,17 @@ func (m *Manager) SrcsetDPR(sourcePath string, t Transform, dprs []int) (string,
 // Decode decodes bytes using the Manager's pixel limit and configured Driver.
 func (m *Manager) Decode(data []byte) (*Image, error) {
 	return FromBytesWithDriver(data, m.cfg.MaxPixels, m.cfg.Driver)
+}
+
+// decodeForTransform decodes bytes for the dynamic route, passing the transform's target output
+// box to a HintedDecoder so it can shrink on load. The hint is omitted when the pipeline needs
+// full-resolution pixels.
+func (m *Manager) decodeForTransform(data []byte, transform Transform) (*Image, error) {
+	width, height, ok := transform.decodeHint()
+	if !ok {
+		width, height = 0, 0
+	}
+	return fromBytesWithHint(data, m.cfg.MaxPixels, m.cfg.Driver, width, height, transform.fit == FitCover)
 }
 
 // Upload decodes an uploaded file using the Manager's pixel limit and configured Driver.
@@ -622,7 +649,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 				encoded, encErr = transformAnimatedFrames(raw, anim.format, serveFormat, transform, m.cfg.MaxPixels, m.cfg.MaxFrames, outQuality)
 			}
 		} else {
-			img, decErr := m.Decode(raw)
+			img, decErr := m.decodeForTransform(raw, transform)
 			if decErr != nil {
 				return nil, decErr
 			}

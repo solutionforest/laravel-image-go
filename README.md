@@ -15,7 +15,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 [Documentation](https://solutionforest.github.io/laravel-image-go/) · [Quick start](https://solutionforest.github.io/laravel-image-go/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-go/#signed-urls)
 
 > **Table of Contents**
-> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Performance](#performance) · [Configuration](#configuration) · [Extensibility](#custom-drivers--transformations) · [Quality & Testing](#quality--testing)
+> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Performance](#performance) · [Configuration](#configuration) · [Drivers](#image-drivers-built-in-and-custom) · [libvips](#optional-libvips-driver-throughput-builds) · [Quality & Testing](#quality--testing)
 
 ---
 
@@ -26,6 +26,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **Full dynamic on-the-fly URL engine** — `GET /img/{path...}` mounted on Laravel Go's bare router (no session/CSRF overhead) with crop, resize, DPR, rotate, flip, sharpen, contrast, brightness, gamma, saturation, blur, pixelate, named presets (`warm`, `cool`, `vivid`, `vintage`, `noir`, `grayscale`, `sepia`, `invert`), and `fm=auto` (`Accept` AVIF → WebP → fallback negotiation).
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, `singleflight` deduplication, `GOMAXPROCS` concurrency limiting, and `image:clear`.
+- **Pluggable image drivers** — the default `pure` driver is zero-CGO; the built-in, opt-in **libvips driver** (`-tags vips`, `IMAGE_DRIVER=vips`) cuts a cold 6 MP → 400×400 JPEG request from **73 ms to 25 ms**; or plug in your own `image.Driver`.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-rust`](https://github.com/solutionforest/laravel-image-rust), so Go and Rust services behind the same CDN generate and verify identical signed URLs.
 
 ---
@@ -41,7 +42,7 @@ Neither official `go.laravel.com` (v0.2) nor `laravel-rust` (v0.2) ships a first
 | Signed `/img/{path...}` with crop, sharpen, contrast & filters | No | No | **Full pipeline** |
 | `fm=auto` (`Accept` AVIF/WebP negotiation + `Vary: Accept`) | No | No | **Yes** |
 | Disk cache + `singleflight` + weak `ETag`/304 + `image:clear` | No | No | **Yes** |
-| Pluggable `Driver` & custom `Transformation` hooks | Yes | No | **Yes** |
+| Pluggable `Driver` & custom `Transformation` hooks | Yes | No | **Yes** (pure Go default, built-in libvips opt-in) |
 | Identical signed URL contract with Laravel Rust | No | No | **Yes (shared golden vectors)** |
 
 ---
@@ -272,6 +273,7 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_AVIF_SPEED` | `8` | AVIF encode speed `0` (slowest/best) .. `10` (fastest); mirrors the Rust sibling |
 | `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
+| `IMAGE_DRIVER` | `pure` | Codec backend: `pure` (zero-CGO, default) or `vips` (requires a build with `-tags vips` and libvips ≥ 8.15) |
 
 ### Metadata & animation limitations
 
@@ -279,13 +281,97 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 - The pure-Go driver keeps ICC for JPEG/PNG/WebP. The `gen2brain/avif` encoder does not embed ICC profiles, so when `fm=auto` (including presets and the default `IMAGE_FORMAT`) resolves to AVIF while `icc` is kept and the source carries a non-sRGB profile (Display P3, Adobe RGB, …), the route serves WebP instead so colours are preserved. An explicit `fm=avif` is still honoured and drops the profile (documented limitation); `icc=strip` makes AVIF safe.
 - Animated GIF and WebP are resized frame-by-frame; `fm=webp` produces animated WebP and `fm=gif` produces animated GIF. Negotiated/defaulted formats keep animation instead of flattening.
 
-> **Progressive JPEG / interlaced PNG:** not supported. The pure-Go stdlib encoders (`image/jpeg`, `image/png`) cannot emit progressive or interlaced output, so no `IMAGE_PROGRESSIVE` option is offered. Use a custom `Driver` (e.g. a future `libvips` backend) if you need it.
+> **Progressive JPEG / interlaced PNG:** not supported by the pure-Go stdlib encoders (`image/jpeg`, `image/png`), so no `IMAGE_PROGRESSIVE` option is offered for the default driver. Use a custom `Driver`, or the optional [libvips driver](#optional-libvips-driver-throughput-builds), if you need progressive/interlaced output.
 
 ---
 
-## Custom Drivers & Transformations
+## Image drivers (built-in and custom)
 
-Swap in a custom codec backend by implementing `image.Driver`, or hook custom pixel algorithms via `image.Transformation`:
+A **driver** is the codec backend: it reads the image header, decodes bytes into pixels, and encodes pixels back into JPEG/PNG/WebP/AVIF/GIF/BMP. Crop, resize, filters and the signed URL contract are the same whichever driver you use.
+
+| Driver | How to select | Needs | Use it when |
+| --- | --- | --- | --- |
+| `pure` (default) | nothing, or `IMAGE_DRIVER=pure` | nothing (`CGO_ENABLED=0`) | you want one portable static binary, cross-compiles, Windows |
+| `vips` (built-in, opt-in) | build with `-tags vips`, then `IMAGE_DRIVER=vips` | cgo + libvips ≥ 8.15 | you are throughput-bound and control the container/VM (~3× faster cold path) |
+| your own | `cfg.Driver = myDriver{}` | whatever your driver needs | you need a codec or behaviour the built-ins don't have |
+
+### Use the built-in libvips driver
+
+1. Install libvips ≥ 8.15 ([commands below](#install-libvips)).
+2. Build with cgo and the `vips` tag:
+
+   ```sh
+   CGO_ENABLED=1 go build -tags vips -o app .
+   ```
+
+3. Turn it on at runtime:
+
+   ```sh
+   IMAGE_DRIVER=vips ./app
+   ```
+
+That is all: the package initialises and hardens libvips once at boot, and the `/img` route and the fluent API (`image.From(r).Upload(...)`, `Load`, `Decode`) use it automatically. If the binary was built **without** `-tags vips`, boot fails with a "rebuild with `-tags vips`" error rather than quietly using the pure driver.
+
+To choose the driver in code instead of the environment (a `configure` function runs after `IMAGE_DRIVER` is read, so it wins):
+
+```go
+app, err := laravel.New(laravel.Options{
+	Packages: []laravel.Package{image.New(func(cfg *image.Config) {
+		driver, err := image.NewVipsDriver() // returns an error in builds without -tags vips
+		if err != nil {
+			log.Fatal(err)
+		}
+		cfg.Driver = driver
+	})},
+})
+```
+
+Outside Laravel Go (for example in a CLI or a worker), pass the driver to the fluent API directly:
+
+```go
+driver, err := image.NewVipsDriver()
+if err != nil {
+	return err
+}
+img, err := image.FromBytesWithDriver(data, 40_000_000, driver)
+if err != nil {
+	return err
+}
+out, err := img.Cover(400, 400).Encode(image.WebP, 82)
+```
+
+### Write your own driver
+
+Implement `image.Driver` and set it on the config:
+
+```go
+type Driver interface {
+	Dimensions(data []byte) (width, height int, format image.Format, err error)
+	Decode(data []byte, maxPixels uint64) (*image.DecodedImage, error)
+	Encode(img *stdimage.NRGBA, format image.Format, quality int) ([]byte, error)
+}
+```
+
+- `Dimensions` must read the header only; it powers the pre-decode `IMAGE_MAX_PIXELS` check. Embedding or delegating to `image.PureGoDriver{}` is the easiest way to reuse it.
+- `Decode` must return an EXIF-upright `*image.NRGBA`, the detected `Format`, and the source ICC profile (or `nil`). Return a `422` error for images over `maxPixels`.
+- Optional speed-ups: implement `image.HintedDecoder` (`DecodeWithHint`, result fits inside the box) and/or `image.CoverHintedDecoder` (`DecodeWithCoverHint`, result covers the box) to shrink on load. The route only passes a hint for pure downscales (no crop, filters or arbitrary rotation), so the hint can never change the output.
+
+```go
+type myDriver struct{ image.PureGoDriver } // reuse Dimensions/Decode, override Encode
+
+func (myDriver) Encode(img *stdimage.NRGBA, format image.Format, quality int) ([]byte, error) {
+	if format == image.JPEG {
+		return encodeWithMozJPEG(img, quality) // your encoder
+	}
+	return image.PureGoDriver{}.Encode(img, format, quality)
+}
+
+image.New(func(cfg *image.Config) { cfg.Driver = myDriver{} })
+```
+
+### Custom transformations
+
+Hook custom pixel algorithms via `image.Transformation`; they run on any driver:
 
 ```go
 img.Transform(image.TransformationFunc(func(n *stdimage.NRGBA) error {
@@ -296,11 +382,80 @@ img.Transform(image.TransformationFunc(func(n *stdimage.NRGBA) error {
 }))
 ```
 
-> **`libvips` is planned, not bundled.** This module ships only the zero-CGO pure-Go driver. A `libvips` backend (`cshum/vipsgen`, behind a `-tags vips` build tag) is a planned follow-up and is **not** in this version; implementing `image.Driver` yourself is the supported extension point today.
+---
+
+## Optional libvips driver (throughput builds)
+
+The module ships an **opt-in** libvips driver built on [`github.com/cshum/vipsgen`](https://github.com/cshum/vipsgen) (MIT). It is compiled in only behind the `vips` build tag and used only when `IMAGE_DRIVER=vips` is set. The default build, the default driver and the default CI jobs stay pure Go with `CGO_ENABLED=0`.
+
+The driver implements the same `image.Driver` interface (dimensions, decode, decode-with-hint, encode). Decode uses libvips shrink-on-load (JPEG DCT scaling and `thumbnail_buffer`), while resize and filters still run in our own code. Encoding uses libvips savers for JPEG, PNG and WebP and libheif (AV1) for AVIF. GIF and BMP fall back to the pure encoder.
+
+### Install libvips
+
+| Platform | Command |
+| --- | --- |
+| Debian/Ubuntu | `apt-get install -y libvips-dev` |
+| Alpine | `apk add vips-dev` |
+| macOS (Homebrew) | `brew install vips pkg-config` |
+| Docker | install `libvips-dev` in the build stage, `libvips` in the runtime stage |
+
+Requires **libvips ≥ 8.15** (Ubuntu 24.04+, Debian 13 "trixie"+, Alpine 3.20+, current Homebrew; Debian 12 and Ubuntu 22.04 ship older versions); the version is checked at boot and a clear error is returned if it is older. On macOS you may also need `export CGO_CFLAGS_ALLOW="-Xpreprocessor"` for the cgo build.
+
+### Build and enable
+
+See [Use the built-in libvips driver](#use-the-built-in-libvips-driver) for the steps and the in-code option. A Docker example:
+
+```dockerfile
+FROM golang:1.27 AS build
+RUN apt-get update && apt-get install -y libvips-dev
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=1 go build -tags vips -o /app .
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libvips42t64 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app /app
+ENV IMAGE_DRIVER=vips
+ENTRYPOINT ["/app"]
+```
+
+`IMAGE_DRIVER=vips` in a binary built **without** `-tags vips` (or with `CGO_ENABLED=0`) **fails at boot** with a message telling you to rebuild; it never silently falls back to the pure driver. Go's default `go build`, `CGO_ENABLED=0`, and the cross-builds stay byte-for-byte unaffected because the vips code is excluded by the build tag.
+
+### Security hardening
+
+libvips is opt-in partly because it loads many formats. When selected, the driver:
+
+- calls `vips_block_untrusted_set(TRUE)` and blocks the svg/pdf/magick/tiff/raw/mat/fits/jxl loaders;
+- only ever dispatches to format-specific loaders for jpeg, png, webp, gif and heif/avif (bmp is decoded by the pure driver);
+- runs libvips with the operation cache off and concurrency 1 per operation, since our CPU semaphore already bounds parallelism;
+- keeps every behavioural guarantee of the pure driver: pre-decode `IMAGE_MAX_PIXELS` check from the header, EXIF auto-orientation, ICC kept by default (`icc=strip` drops it), EXIF/XMP/GPS always stripped, the same animated-image semantics and error mapping (400/403/404/422). The signed-URL contract is unchanged.
+
+### When to choose it
+
+Choose `IMAGE_DRIVER=vips` when you are throughput-bound and can ship a C dependency (a container or VM you control). Keep the pure driver when you need a single portable static binary, `CGO_ENABLED=0`, or a Windows/cross-compiled build.
+
+> **Licence:** libvips is LGPL-2.1 and is dynamically linked when you build with `-tags vips`; this module stays MIT.
 
 ---
 
 ## Performance
+
+### At a glance
+
+Cold cache miss, 6 MP (3000×2000) JPEG source, Apple M3 Max. Lower is better.
+
+| Cover 400×400 → | Original Go (`0187329`) | Pure Go today | libvips driver | Rust sibling |
+| --- | :---: | :---: | :---: | :---: |
+| JPEG q82 | 169.9 ms | 73.2 ms | **24.6 ms** | 25.7 ms |
+| WebP q82 | 171.4 ms | 74.5 ms | **34.2 ms** | — |
+| AVIF q82 | — | 133 ms | **38.7 ms** | — |
+| Cache hit (in-memory LRU) | — | **19 µs** | 19 µs | — |
+
+- The pure driver is now **2.3× faster** than the first release and on par with `disintegration/imaging`.
+- The libvips driver is another **~3× faster** on the cold path, matching the Rust sibling, at the cost of a C dependency.
+- Cache hits never decode, so they cost the same on every driver.
+
+The details and reproduction commands follow.
 
 [`benchmark_test.go`](benchmark_test.go) measures the exact decode → transform → encode pipeline the signed `/img` route executes on a cache miss. Reproduce it with:
 
@@ -321,6 +476,18 @@ go test -run '^$' -bench . -benchmem ./...
 | Cover 400×400 → JPEG q82, Display-P3 source (ICC kept) | — | **72.4 ms** | — |
 
 ¹ Go AVIF encoding is ~2× the JPEG path. `gen2brain/avif` runs libavif compiled to WebAssembly under `wazero` so the build stays `CGO_ENABLED=0`: no C dependency, but noticeably slower than native `ravif` in Rust. The first call also pays a one-off ~0.6 s WASM-compile cost. Since `fm=auto` now prefers AVIF (matching Rust), this is the cost of the default negotiated format on Go — keep `fm=webp`/`fm=jpg` for latency-critical paths until a native or faster AVIF encoder lands.
+
+### libvips driver (optional, `-tags vips`)
+
+Same rig, same 6 MP JPEG source, same cold “decode → cover 400×400 → q82” pipeline. Pure rows use `CGO_ENABLED=0`; vips rows use `CGO_ENABLED=1 -tags vips` with libvips 8.18.4 and `IMAGE_DRIVER=vips`:
+
+| Scenario | Pure Go | libvips | Speed-up |
+| --- | :---: | :---: | :---: |
+| Cover 400×400 → JPEG q82 | 73.3 ms | **24.6 ms** | 3.0× |
+| Cover 400×400 → WebP q82 | 74.8 ms | **34.2 ms** | 2.2× |
+| Cover 400×400 → AVIF q82 | 132.2 ms | **38.7 ms** | 3.4× |
+
+The JPEG path is DCT shrink-on-load (power-of-two factor) followed by a small final resize; WebP/AVIF use `thumbnail_buffer`. Per-request allocations also fall sharply for JPEG (≈35 MB → ≈14 MB). The **≤ 30 ms** AHL-708 target for cold cover → JPEG is met at 24.6 ms. Reproduce with `CGO_ENABLED=1 go test -tags vips -run '^$' -bench 'BenchmarkVips' ./...`.
 
 What changed to close the gap:
 
@@ -368,7 +535,8 @@ Same machine, same 3000×2000 JPEG, same “cover 400×400 → JPEG q82” workl
 | Implementation | Latency | Relative |
 | --- | :---: | :---: |
 | Rust (`laravel-image-rust`, shrink-on-load) | **25.7 ms** | **1.0×** |
-| Go (`laravel-image-go`, this repo) | 73.2 ms | 2.8× slower |
+| Go (`laravel-image-go`, this repo, pure driver) | 73.2 ms | 2.8× slower |
+| Go (`laravel-image-go`, libvips driver, `-tags vips`) | **24.6 ms** | ~1.0× |
 
 **Reading the numbers:** the Go cold path is now decode-bound — the stdlib `image/jpeg` entropy decode of 6 MP is most of the ~69 ms, and the resample/encode additions are single digits. The AHL-700 target of **Go cold cover ≤ 80 ms is met** (73.2 ms, on par with `imaging`). After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`); set `IMAGE_MEMORY_CACHE_BYTES` to also serve warm derivatives from an in-memory LRU and skip storage round-trips entirely.
 
@@ -382,6 +550,7 @@ This module enforces maximum-strictness static analysis in `.golangci.yml` and G
 
 - `golangci-lint` v2 with **50+ strict linters** (`errcheck` incl. blank & type assertions, `govet` enable-all + `shadow`, `staticcheck` all, `gosec`, `gocritic`, `revive`, `errorlint`, `nilerr`, `nilnil`, `noctx`, `exhaustive`, `modernize`, `testableexamples`, etc.) — **0 issues, 0 `//nolint` suppressions**
 - Race detector (`-race`), statement coverage tracking (~90%), and `CGO_ENABLED=0` cross-platform builds (Linux, macOS, Windows)
+- A separate `vips` CI job installs libvips and runs build, lint and `-race` tests with `-tags vips`; the default jobs still need no C libraries
 - Automated `govulncheck` vulnerability scanning
 
 Run the full local verification suite:

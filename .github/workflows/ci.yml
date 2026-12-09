@@ -73,3 +73,32 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: go build ./...
+
+  vips:
+    name: libvips driver (-tags vips)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install libvips
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvips-dev
+          pkg-config --modversion vips
+      - name: Build (-tags vips)
+        env:
+          CGO_ENABLED: "1"
+        run: go build -tags vips ./...
+      - name: Lint (-tags vips)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --build-tags vips
+        env:
+          CGO_ENABLED: "1"
+      - name: Test (-tags vips)
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -tags vips ./...
