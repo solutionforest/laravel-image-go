@@ -319,7 +319,19 @@ func FromUpload(upload *web.Upload) (img *Image, err error) {
 			err = fmt.Errorf("image: closing upload %s: %w", upload.Name, closeErr)
 		}
 	}()
-	return FromReader(f)
+	// Cap the read at the same 64 MiB source limit as FromStorage and the signed route.
+	data, readErr := io.ReadAll(io.LimitReader(f, maxSourceBytes+1))
+	if readErr != nil {
+		return nil, fmt.Errorf("image: reading upload %s: %w", upload.Name, readErr)
+	}
+	if int64(len(data)) > maxSourceBytes {
+		return nil, &wrappedStatusError{
+			base:   ErrTooLarge,
+			detail: fmt.Sprintf("image: upload %s exceeds %d bytes", upload.Name, maxSourceBytes),
+			status: http.StatusUnprocessableEntity,
+		}
+	}
+	return FromBytes(data)
 }
 
 // FromStorage loads and decodes an image from a Laravel Go storage disk.
