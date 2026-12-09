@@ -56,6 +56,40 @@ type Driver interface {
 	Encode(img *stdimage.NRGBA, format Format, quality int) ([]byte, error)
 }
 
+// HintedDecoder is an optional Driver capability. When a target width/height is known before
+// decoding (the dynamic route's output box), a backend may shrink on load instead of decoding
+// the full-resolution source and discarding most of it. Drivers that do not implement it are
+// decoded at full resolution. The decoded image must fit inside the box (contain); a zero
+// target dimension means "derive it from the source aspect".
+type HintedDecoder interface {
+	DecodeWithHint(data []byte, maxPixels uint64, targetWidth, targetHeight int) (*DecodedImage, error)
+}
+
+// CoverHintedDecoder is an optional Driver capability for fit=cover requests. Unlike
+// HintedDecoder (which only shrinks to fit inside the box), the decoded result must contain at
+// least enough pixels to fill the box, so a contain-sized image is never upscaled to cover it.
+// The caller still applies its cover operation afterwards (a no-op when the backend already
+// cropped to the box).
+type CoverHintedDecoder interface {
+	DecodeWithCoverHint(data []byte, maxPixels uint64, targetWidth, targetHeight int) (*DecodedImage, error)
+}
+
+// decodeWithDriver decodes through the best matching hint capability when the driver supports it
+// and a target hint is present; otherwise it falls back to the plain Decode.
+func decodeWithDriver(driver Driver, data []byte, maxPixels uint64, targetWidth, targetHeight int, cover bool) (*DecodedImage, error) {
+	if targetWidth > 0 || targetHeight > 0 {
+		if cover {
+			if hinted, ok := driver.(CoverHintedDecoder); ok {
+				return hinted.DecodeWithCoverHint(data, maxPixels, targetWidth, targetHeight)
+			}
+		}
+		if hinted, ok := driver.(HintedDecoder); ok {
+			return hinted.DecodeWithHint(data, maxPixels, targetWidth, targetHeight)
+		}
+	}
+	return driver.Decode(data, maxPixels)
+}
+
 // PureGoDriver is the default zero-CGO driver supporting JPEG, PNG, WebP (lossy & lossless),
 // AVIF, GIF, and BMP with pre-decode pixel-limit enforcement and EXIF auto-orientation.
 type PureGoDriver struct{}

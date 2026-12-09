@@ -241,7 +241,24 @@ func FromBytesWithLimit(data []byte, maxPixels uint64) (*Image, error) {
 
 // FromBytesWithDriver decodes image bytes using a custom Driver.
 func FromBytesWithDriver(data []byte, maxPixels uint64, driver Driver) (*Image, error) {
-	decoded, err := driver.Decode(data, maxPixels)
+	return FromBytesWithHintAndDriver(data, maxPixels, driver, 0, 0)
+}
+
+// FromBytesWithHintAndDriver decodes image bytes using a custom Driver, passing an optional
+// target-size hint so a HintedDecoder can shrink on load. A zero hint dimension means the
+// source aspect is used.
+func FromBytesWithHintAndDriver(data []byte, maxPixels uint64, driver Driver, targetWidth, targetHeight int) (*Image, error) {
+	return fromBytesWithHint(data, maxPixels, driver, targetWidth, targetHeight, false)
+}
+
+// FromBytesWithCoverHintAndDriver is like FromBytesWithHintAndDriver for fit=cover: the decoded
+// image has at least enough pixels to fill the target box, so a later cover never upscales.
+func FromBytesWithCoverHintAndDriver(data []byte, maxPixels uint64, driver Driver, targetWidth, targetHeight int) (*Image, error) {
+	return fromBytesWithHint(data, maxPixels, driver, targetWidth, targetHeight, true)
+}
+
+func fromBytesWithHint(data []byte, maxPixels uint64, driver Driver, targetWidth, targetHeight int, cover bool) (*Image, error) {
+	decoded, err := decodeWithDriver(driver, data, maxPixels, targetWidth, targetHeight, cover)
 	if err != nil {
 		return nil, err
 	}

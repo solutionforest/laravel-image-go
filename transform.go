@@ -763,6 +763,51 @@ func (t Transform) ResolveFormat(sourcePath, accept string, defaultFormat Format
 	return t.format.Resolve(accept, fallback)
 }
 
+// decodeHint returns the target output box (after DPR and right-angle axis swap) that a
+// HintedDecoder may use to shrink on load. It returns ok=false when the pipeline needs
+// full-resolution pixels (explicit crop, arbitrary rotation, filters or adjustments), so a
+// shrink-on-load backend cannot silently change the result. A zero dimension means "derive it
+// from the source aspect".
+func (t Transform) decodeHint() (width, height int, ok bool) {
+	if t.crop != nil {
+		return 0, 0, false
+	}
+	if t.rotate != 0 && t.rotate != 90 && t.rotate != 180 && t.rotate != 270 {
+		return 0, 0, false
+	}
+	if t.brightness != 0 || t.contrast != 0 || t.saturation != 0 ||
+		t.blur != 0 || t.sharpen != 0 || t.pixelate != 0 {
+		return 0, 0, false
+	}
+	if t.gammaHundredths > 0 && t.gammaHundredths != 100 {
+		return 0, 0, false
+	}
+	if len(t.filters) != 0 {
+		return 0, 0, false
+	}
+
+	dpr := max(1, t.dpr)
+	width = t.width * dpr
+	height = t.height * dpr
+	if width == 0 && height == 0 {
+		return 0, 0, false
+	}
+	if t.rotate == 90 || t.rotate == 270 {
+		width, height = height, width
+	}
+
+	fit := t.fit
+	if fit == "" {
+		fit = FitScaleDown
+	}
+	// Cover crops to fill the box, so both target dimensions must be known before decoding and
+	// the anchor must be centred (a non-centre anchor expects pixels the backend would crop away).
+	if fit == FitCover && (width == 0 || height == 0 || !t.position.IsCenter()) {
+		return 0, 0, false
+	}
+	return width, height, true
+}
+
 // ApplyWithLimit executes the full Transform pipeline on img, enforcing maxPixels.
 func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) {
 	if img.err != nil {
