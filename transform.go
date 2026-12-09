@@ -800,6 +800,12 @@ func (t Transform) decodeHint() (width, height int, ok bool) {
 	if fit == "" {
 		fit = FitScaleDown
 	}
+	// fit=resize stretches to the exact box without keeping the aspect ratio. A contain-sized
+	// shrink-on-load would leave one axis short and force the stretch to upscale it, so resize
+	// always decodes at full resolution.
+	if fit == FitResize {
+		return 0, 0, false
+	}
 	// Cover crops to fill the box, so both target dimensions must be known before decoding and
 	// the anchor must be centred (a non-centre anchor expects pixels the backend would crop away).
 	if fit == FitCover && (width == 0 || height == 0 || !t.position.IsCenter()) {

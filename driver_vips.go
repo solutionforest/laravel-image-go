@@ -229,6 +229,15 @@ func loadVipsFull(data []byte, format Format) (*vips.Image, error) {
 // vipsImageToNRGBA converts a loaded vips image into a straight-alpha *image.NRGBA. EXIF
 // orientation has already been applied by the loader (JPEG) or thumbnail.
 func vipsImageToNRGBA(image *vips.Image) (*stdimage.NRGBA, error) {
+	// CMYK JPEGs load as 4-band CMYK; without a conversion the K channel would be read as
+	// alpha. thumbnail already imports CMYK, but jpegload (full and DCT-shrink paths) does not.
+	if image.Interpretation() == vips.InterpretationCmyk {
+		err := image.Colourspace(vips.InterpretationSrgb, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Normalise to 8-bit sRGB bands.
 	if image.BandFormat() != vips.BandFormatUchar {
 		if image.BandFormat() == vips.BandFormatUshort {

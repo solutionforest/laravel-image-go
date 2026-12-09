@@ -126,10 +126,37 @@ IMAGE_DRIVER=vips ./your-app</code></pre>
         </article>
         <article>
           <h3>What you get</h3>
-          <pre tabindex="0"><code>Cold cover 400×400 → JPEG q82 (6 MP source)
-pure Go:  73.3 ms
-libvips:  24.6 ms</code></pre>
+          <pre tabindex="0"><code>Cold cover 400×400, 6 MP JPEG source (M3 Max)
+         pure Go    libvips
+JPEG     73.3 ms    24.6 ms
+WebP     74.8 ms    34.2 ms
+AVIF    132.2 ms    38.7 ms</code></pre>
           <p>Decode uses libvips shrink-on-load; resize and filters stay in our code. Behaviour is unchanged: pixel limits, EXIF orientation, ICC kept/<code>icc=strip</code>, EXIF/GPS stripping, animation semantics and error codes all match the pure driver.</p>
+        </article>
+      </div>
+      <div class="grid">
+        <article>
+          <h3>Select it in code</h3>
+          <pre tabindex="0"><code>image.New(func(cfg *image.Config) {
+	driver, err := image.NewVipsDriver()
+	if err != nil {
+		log.Fatal(err) // built without -tags vips
+	}
+	cfg.Driver = driver
+})</code></pre>
+          <p>A configure function runs after <code>IMAGE_DRIVER</code> is read, so it wins. Outside Laravel Go, use <code>image.FromBytesWithDriver(data, maxPixels, driver)</code>.</p>
+        </article>
+        <article>
+          <h3>Bring your own driver</h3>
+          <pre tabindex="0"><code>type myDriver struct{ image.PureGoDriver }
+
+func (myDriver) Encode(img *stdimage.NRGBA,
+	format image.Format, quality int) ([]byte, error) {
+	// your encoder here
+}
+
+image.New(func(cfg *image.Config) { cfg.Driver = myDriver{} })</code></pre>
+          <p>Implement <code>Dimensions</code>, <code>Decode</code> and <code>Encode</code>; add <code>DecodeWithHint</code> / <code>DecodeWithCoverHint</code> to shrink on load.</p>
         </article>
       </div>
       <p>The driver hardens libvips (<code>vips_block_untrusted_set</code>, only jpeg/png/webp/gif/heif loaders, cache off, concurrency 1). libvips is LGPL-2.1 and dynamically linked; this library stays MIT.</p>
