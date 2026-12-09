@@ -14,6 +14,13 @@ package image
 static void iv_harden(void) {
 	vips_block_untrusted_set(TRUE);
 
+	// vips.Startup is a process-wide sync.Once: if the host application started libvips first
+	// with its own Config, our cache/concurrency settings would be ignored. Enforce them here.
+	vips_cache_set_max(0);
+	vips_cache_set_max_mem(0);
+	vips_cache_set_max_files(0);
+	vips_concurrency_set(1);
+
 	static const char *blocked[] = {
 		"svgload", "svgload_buffer", "svgload_source",
 		"pdfload", "pdfload_buffer", "pdfload_source",
@@ -30,6 +37,9 @@ static void iv_harden(void) {
 }
 
 static int iv_version(int flag) { return vips_version(flag); }
+
+static int iv_cache_max(void) { return vips_cache_get_max() + (int)vips_cache_get_max_mem() + vips_cache_get_max_files(); }
+static int iv_concurrency(void) { return vips_concurrency_get(); }
 */
 import "C"
 
@@ -386,4 +396,10 @@ func (VipsDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byt
 	default:
 		return nil, newUnsupportedFormatError(string(format))
 	}
+}
+
+// vipsHardeningState reports the libvips operation-cache budget (sum of the entry, memory and file
+// limits; 0 means disabled) and the worker concurrency, for tests.
+func vipsHardeningState() (cacheBudget, concurrency int) {
+	return int(C.iv_cache_max()), int(C.iv_concurrency())
 }
