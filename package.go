@@ -40,6 +40,9 @@ type Config struct {
 	Format Format
 	// SignKey sets HMAC-SHA256 signing key (IMAGE_SIGN_KEY, falls back to APP_KEY).
 	SignKey string
+	// PreviousSignKeys lists earlier APP_PREVIOUS_KEYS used only to verify signatures, so links
+	// signed before a key rotation keep working. New URLs are always signed with SignKey.
+	PreviousSignKeys []string
 	// SourceDisk names the storage disk for source images (IMAGE_SOURCE_DISK, default app disk).
 	SourceDisk string
 	// CacheDisk names the storage disk for cached derivatives (IMAGE_CACHE_DISK, default app disk).
@@ -215,6 +218,8 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 	}
 	if cfg.SignKey == "" && app.Config() != nil {
 		cfg.SignKey = app.Config().App.Key
+		// Previous APP_KEY values verify older links after a key rotation; they never sign.
+		cfg.PreviousSignKeys = append([]string(nil), app.Config().App.PreviousKeys...)
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -406,6 +411,20 @@ func (m *Manager) ClearCache(ctx context.Context, sourcePath string) error {
 	return nil
 }
 
+// verifySignature checks sig against the current signing key and any previous APP_PREVIOUS_KEYS.
+// New URLs are only ever signed with the current key (see [Manager.URL]).
+func (m *Manager) verifySignature(sourcePath string, t Transform, sig string) bool {
+	if Verify(m.cfg.SignKey, sourcePath, t, sig) {
+		return true
+	}
+	for _, key := range m.cfg.PreviousSignKeys {
+		if key != "" && Verify(key, sourcePath, t, sig) {
+			return true
+		}
+	}
+	return false
+}
+
 // Show is the Laravel Go handler serving signed dynamic transforms at GET /img/{path...}.
 func (m *Manager) Show(r *web.Request) *web.Response {
 	rawPath := r.PathValue("path")
@@ -418,7 +437,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	if sig == "" || !Verify(m.cfg.SignKey, sourcePath, transform, sig) {
+	if sig == "" || !m.verifySignature(sourcePath, transform, sig) {
 		return web.Fail(ErrInvalidSignature)
 	}
 	if valErr := transform.Validate(m.cfg); valErr != nil {
@@ -454,13 +473,13 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		}
 	}
 	if !haveMeta {
-		var sizeErr error
-		size, sizeErr = sourceDisk.Size(r, sourcePath)
-		if sizeErr != nil {
-			return web.Fail(mapStorageErr(sizeErr))
+		info, statErr := sourceDisk.Stat(r, sourcePath)
+		if statErr != nil {
+			return web.Fail(mapStorageErr(statErr))
 		}
-		if modTime, modErr := sourceDisk.LastModified(r, sourcePath); modErr == nil {
-			modUnix = modTime.Unix()
+		size = info.Size
+		if !info.LastModified.IsZero() {
+			modUnix = info.LastModified.Unix()
 		}
 		if meta != nil {
 			meta.put(sourcePath, size, modUnix)

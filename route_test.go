@@ -20,6 +20,7 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/laraveltest"
 	"go.laravel.com/storage"
 
 	"github.com/gen2brain/webp"
@@ -938,5 +939,110 @@ func TestTransparentAnimatedWebPResizeKeepsAlpha(t *testing.T) {
 	}
 	if _, _, _, a := g.Image[0].At(0, 0).RGBA(); a != 0 {
 		t.Fatalf("gif corner alpha = %d, want 0", a)
+	}
+}
+
+func TestPreviousAppKeysVerifyButNewSignaturesUseCurrentKey(t *testing.T) {
+	const currentKey = "base64:current-rotation-key"
+	const oldKey = "previous-rotation-key"
+
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+	})
+	// FakeDisk replaces the real temp-dir disk with one the test framework cleans up.
+	client := laraveltest.New(t, laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":           currentKey,
+			"APP_PREVIOUS_KEYS": oldKey,
+			"APP_DEBUG":         "true",
+			"FILESYSTEM_DISK":   "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	}, laraveltest.FakeDisk("local"))
+
+	ctx := client.Context()
+	seedPNG, err := image.NewCanvasWithColor(64, 48, image.RGB(10, 20, 30)).ToPNG().Bytes()
+	if err != nil {
+		t.Fatalf("encode seed: %v", err)
+	}
+	if putErr := storage.From(ctx).Put(ctx, "photos/rot.png", seedPNG); putErr != nil {
+		t.Fatalf("put seed: %v", putErr)
+	}
+
+	tr := image.NewTransform().Width(16)
+	oldURL, err := image.SignedURL("/img", oldKey, "photos/rot.png", tr)
+	if err != nil {
+		t.Fatalf("old SignedURL: %v", err)
+	}
+	currentURL, err := image.URL(ctx, "photos/rot.png", tr)
+	if err != nil {
+		t.Fatalf("image.URL: %v", err)
+	}
+	forgedURL, err := image.SignedURL("/img", "attacker-key", "photos/rot.png", tr)
+	if err != nil {
+		t.Fatalf("forged SignedURL: %v", err)
+	}
+
+	// A link signed before the rotation (previous APP_KEY) still verifies.
+	if res := client.Get("http://localhost" + oldURL); res.Status != http.StatusOK {
+		t.Fatalf("previous-key URL = %d: %s", res.Status, res.Body)
+	}
+	// Current URLs verify and are signed with the current key only.
+	if res := client.Get("http://localhost" + currentURL); res.Status != http.StatusOK {
+		t.Fatalf("current-key URL = %d: %s", res.Status, res.Body)
+	}
+	currentSig := currentURL[strings.LastIndex(currentURL, "&s=")+3:]
+	if got := image.Sign(currentKey, "photos/rot.png", tr); got != currentSig {
+		t.Fatalf("signature = %q, want current-key signature %q", currentSig, got)
+	}
+	if image.Sign(oldKey, "photos/rot.png", tr) == currentSig {
+		t.Fatal("new URL was signed with the previous key, expected the current key")
+	}
+	// A signature from a key that is neither current nor previous fails.
+	if res := client.Get("http://localhost" + forgedURL); res.Status != http.StatusForbidden {
+		t.Fatalf("forged URL = %d, want 403", res.Status)
+	}
+}
+
+func TestGetRouteAnswersHead(t *testing.T) {
+	imgPkg := image.New(func(cfg *image.Config) {
+		cfg.SignKey = "solutionforest-go-test-key-32bytes"
+		cfg.MaxDimension = 1000
+		cfg.MaxPixels = 1_000_000
+	})
+	client := laraveltest.New(t, laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_DEBUG":       "true",
+			"FILESYSTEM_DISK": "local",
+		}),
+		Packages: []laravel.Package{imgPkg},
+	}, laraveltest.FakeDisk("local"))
+
+	ctx := client.Context()
+	seedPNG, err := image.NewCanvasWithColor(64, 48, image.RGB(20, 120, 200)).ToPNG().Bytes()
+	if err != nil {
+		t.Fatalf("encode seed: %v", err)
+	}
+	if putErr := storage.From(ctx).Put(ctx, "photos/head.png", seedPNG); putErr != nil {
+		t.Fatalf("put seed: %v", putErr)
+	}
+	signedURL, err := image.URL(ctx, "photos/head.png", image.NewTransform().Width(24).Format(image.PNG))
+	if err != nil {
+		t.Fatalf("image.URL: %v", err)
+	}
+
+	getRes := client.Get("http://localhost" + signedURL)
+	if getRes.Status != http.StatusOK {
+		t.Fatalf("GET = %d: %s", getRes.Status, getRes.Body)
+	}
+
+	// Routes are matched per HTTP method in framework v0.3; a `Get` route must still answer `HEAD`.
+	headRes := client.Head("http://localhost" + signedURL)
+	if headRes.Status != http.StatusOK {
+		t.Fatalf("HEAD = %d: %s", headRes.Status, headRes.Body)
+	}
+	if etag := headRes.Header.Get("ETag"); etag == "" || etag != getRes.Header.Get("ETag") {
+		t.Fatalf("HEAD ETag = %q, GET ETag = %q", etag, getRes.Header.Get("ETag"))
 	}
 }
