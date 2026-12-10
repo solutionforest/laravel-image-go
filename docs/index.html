@@ -118,12 +118,12 @@ app, err := laravel.New(laravel.Options{
       <div class="grid">
         <article>
           <h3>Perceptual quality</h3>
-          <p><code>q=auto</code>, <code>q=auto:eco</code>, and <code>q=auto:best</code> pick the smallest lossy quality meeting an in-tree SSIM proxy target (&ge; 80 / 70 / 88) using a bounded encode search.</p>
+          <p><code>q=auto</code>, <code>q=auto:eco</code>, and <code>q=auto:best</code> pick the smallest lossy quality meeting an in-tree windowed SSIM target (<code>auto</code> &ge; 80, <code>auto:eco</code> &ge; 70, <code>auto:best</code> &ge; 88) using a bounded encode search.</p>
           <pre tabindex="0"><code>t := image.NewTransform().Width(800).AutoQuality(image.AutoQualityEco)</code></pre>
         </article>
         <article>
           <h3>Quantized PNG &amp; smart crop</h3>
-          <p>Lossy PNG (<code>q &lt; 100</code>) is palette-quantized with per-entry alpha and best-compression DEFLATE. <code>pos=smart</code> chooses a saliency focal point and <code>trim</code> removes a uniform border before resizing.</p>
+          <p>PNG is palette-quantized only when <code>q</code> is set below 100 (or <code>q=auto*</code>), with per-entry alpha and best-compression DEFLATE. <code>pos=smart</code> chooses a saliency focal point and <code>trim</code> removes a uniform border before resizing.</p>
         </article>
         <article>
           <h3>CDN tags &amp; ThumbHash</h3>

@@ -214,7 +214,7 @@ flowchart LR
 | `pixelate` | `1..100` | Mosaic block size |
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
-| `q` | `1..100` or `auto`, `auto:eco`, `auto:best` | Fixed lossy quality, or perceptual auto-quality (in-tree SSIM proxy targeting ≥ 80 / 70 / 88) via a bounded encode search |
+| `q` | `1..100` or `auto`, `auto:eco`, `auto:best` | Fixed lossy quality, or perceptual auto-quality (in-tree windowed SSIM; `auto` ≥ 80, `auto:eco` ≥ 70, `auto:best` ≥ 88) via a bounded encode search |
 | `icc` | `strip`, `keep` | Drop or keep the source ICC colour profile (default: keep; EXIF/GPS is always stripped). With `fm=auto` a non-sRGB profile falls back to WebP so the profile survives AVIF's encoder limitation |
 | `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
@@ -260,8 +260,9 @@ t := image.NewTransform().Width(800).Fit(image.FitCover).AutoQuality(image.AutoQ
 smart := image.NewTransform().Width(400).Height(400).Fit(image.FitCover).Position(image.Smart)
 trimmed := image.NewTransform().Width(300).Trim(25)
 
-// Lossy PNG (q < 100) is palette-quantized with per-entry alpha and best-compression DEFLATE;
-// q=100 stays 32-bit lossless (and keeps ICC).
+// PNG is palette-quantized (per-entry alpha, best-compression DEFLATE) only when a quality below
+// 100 is requested: q=1..99 or q=auto* in the URL, or Quality()/Encode() in code. Without one,
+// and at q=100, PNG stays 32-bit lossless. PNGs that keep an ICC profile also stay lossless.
 thumb, _ := img.Encode(image.PNG, 80)
 
 // ThumbHash LQIP: ~25 bytes, Base64, and a ready-to-use blurred data URI.
@@ -271,8 +272,13 @@ placeholder, _ := img.ThumbHashDataURI()
 
 Set `IMAGE_CACHE_TAGS=true` to add `Cache-Tag: img,img:<sha256-prefix>` and the equivalent
 `Surrogate-Key` on both `200` and `304`, so a CDN can purge every variant of one source image in a
-single API call. (The Go auto-quality search uses an in-tree SSIM proxy rather than Rust's
-SSIMULACRA2; the signed URL contract is still byte-identical across both languages.)
+single API call.
+
+The Go auto-quality search scores probes with an in-tree windowed SSIM (8×8 luma windows) mapped
+to a 0..100 scale as `100 - 1000 × (1 - SSIM)`, so the tier targets 70 / 80 / 88 correspond to a
+mean SSIM of 0.970 / 0.980 / 0.988. Rust scores with SSIMULACRA2 instead, so the two may pick
+slightly different qualities for the same image; the signed URL contract is still byte-identical.
+If no probe reaches the target, the highest-quality probe is served.
 
 ---
 

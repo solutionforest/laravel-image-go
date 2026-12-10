@@ -693,9 +693,14 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			if stripICC {
 				processed.StripICC()
 			}
-			if autoQuality != "" {
+			switch {
+			case autoQuality != "":
 				encoded, encErr = processed.EncodeAuto(serveFormat, autoQuality)
-			} else {
+			case serveFormat == PNG && transform.OutputQuality() == 0:
+				// PNG is palette-quantized only when the URL asks for it (q=1..99 or q=auto*);
+				// the configured default quality never makes PNG output lossy.
+				encoded, encErr = processed.Encode(serveFormat, 100)
+			default:
 				encoded, encErr = processed.Encode(serveFormat, outQuality)
 			}
 		}

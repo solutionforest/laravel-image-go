@@ -12,11 +12,11 @@ import (
 type AutoQuality string
 
 const (
-	// AutoQualityEco targets the smallest output (SSIM-proxy score ≥ 70).
+	// AutoQualityEco targets the smallest output (score ≥ 70, mean SSIM ≥ 0.970).
 	AutoQualityEco AutoQuality = "auto:eco"
-	// AutoQualityStandard is the balanced default (score ≥ 80).
+	// AutoQualityStandard is the balanced default (score ≥ 80, mean SSIM ≥ 0.980).
 	AutoQualityStandard AutoQuality = "auto"
-	// AutoQualityBest targets the highest fidelity (score ≥ 88).
+	// AutoQualityBest targets the highest fidelity (score ≥ 88, mean SSIM ≥ 0.988).
 	AutoQualityBest AutoQuality = "auto:best"
 )
 
@@ -101,85 +101,139 @@ const (
 )
 
 // searchQuality runs a bounded binary search for the smallest quality meeting target and returns
-// the encoded bytes. Perceptual scores use an in-tree SSIM proxy (0..100).
+// the encoded bytes. When no probe meets the target, the highest-quality probe is returned so a
+// demanding tier never degrades to the lowest quality.
 func searchQuality(source *stdimage.NRGBA, target float64, encode func(quality int) ([]byte, error)) ([]byte, error) {
 	low, high := minProbeQuality, maxProbeQuality
-	var best, smallest []byte
+	var best, fallback []byte
+	fallbackQuality := -1
 	for probe := 0; probe < maxProbes && low <= high; probe++ {
 		mid := low + (high-low)/2
 		data, err := encode(mid)
 		if err != nil {
 			return nil, err
 		}
-		if smallest == nil || len(data) < len(smallest) {
-			smallest = data
-		}
 		if perceptualScore(source, data) >= target {
 			best = data
 			high = mid - 1
 		} else {
+			if mid > fallbackQuality {
+				fallback, fallbackQuality = data, mid
+			}
 			low = mid + 1
 		}
 	}
 	if best != nil {
 		return best, nil
 	}
-	if smallest != nil {
-		return smallest, nil
+	if fallback != nil {
+		return fallback, nil
 	}
 	return nil, newEncodeError("auto-quality search produced no encode")
 }
 
-// perceptualScore decodes encoded bytes and computes a global SSIM score scaled to 0..100.
+// perceptualScore decodes encoded bytes and returns a 0..100 perceptual score derived from the
+// windowed mean SSIM: score = 100 - 1000*(1-SSIM). The scale is calibrated so the tier targets
+// (70 / 80 / 88, i.e. SSIM 0.970 / 0.980 / 0.988) land on similar JPEG qualities to the
+// SSIMULACRA2 targets used by laravel-image-rust.
 func perceptualScore(source *stdimage.NRGBA, encoded []byte) float64 {
 	probe, _, err := stdimage.Decode(bytes.NewReader(encoded))
 	if err != nil {
 		return 0
 	}
 	decoded := toNRGBA(probe)
-	if decoded.Bounds() != source.Bounds() {
+	if decoded.Bounds().Dx() != source.Bounds().Dx() || decoded.Bounds().Dy() != source.Bounds().Dy() {
 		return 0
 	}
-	return ssimScore(source, decoded) * 100
+	return math.Max(0, 100-1000*(1-ssimScore(source, decoded)))
 }
 
-// ssimScore computes a global structural similarity (0..1) over luminance planes.
-func ssimScore(a, b *stdimage.NRGBA) float64 {
-	bounds := a.Bounds()
-	total := float64(bounds.Dx() * bounds.Dy())
-	if total == 0 {
-		return 1
-	}
-	var sumA, sumB, sumAA, sumBB, sumAB float64
-	for y := range bounds.Dy() {
-		for x := range bounds.Dx() {
-			pa := a.NRGBAAt(x, y)
-			pb := b.NRGBAAt(x, y)
-			va := 0.299*float64(pa.R) + 0.587*float64(pa.G) + 0.114*float64(pa.B)
-			vb := 0.299*float64(pb.R) + 0.587*float64(pb.G) + 0.114*float64(pb.B)
-			sumA += va
-			sumB += vb
-			sumAA += va * va
-			sumBB += vb * vb
-			sumAB += va * vb
+const (
+	ssimWindow = 8
+	ssimStride = 4
+)
+
+// lumaPlane returns the BT.601 luma of img composited over black, row-major.
+func lumaPlane(img *stdimage.NRGBA) []float64 {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := make([]float64, w*h)
+	for y := range h {
+		row := img.Pix[y*img.Stride : y*img.Stride+w*4]
+		for x := range w {
+			p := row[x*4 : x*4+4]
+			alpha := float64(p[3]) / 255
+			out[y*w+x] = (0.299*float64(p[0]) + 0.587*float64(p[1]) + 0.114*float64(p[2])) * alpha
 		}
 	}
-	meanA := sumA / total
-	meanB := sumB / total
-	varA := sumAA/total - meanA*meanA
-	varB := sumBB/total - meanB*meanB
-	cov := sumAB/total - meanA*meanB
+	return out
+}
+
+// ssimScore computes the mean SSIM (0..1) over 8x8 luma windows with a stride of 4, using
+// summed-area tables so the cost is linear in the pixel count. Unlike a single global SSIM,
+// local windows are sensitive to blocking, ringing, and banding.
+func ssimScore(a, b *stdimage.NRGBA) float64 {
+	w, h := a.Bounds().Dx(), a.Bounds().Dy()
+	if w == 0 || h == 0 {
+		return 1
+	}
+	la, lb := lumaPlane(a), lumaPlane(b)
+	win := min(ssimWindow, w, h)
+	stride := max(1, min(ssimStride, win))
+
+	// Summed-area tables of a, b, a², b², ab with a one-pixel zero border.
+	sw := w + 1
+	sa := make([]float64, sw*(h+1))
+	sb := make([]float64, sw*(h+1))
+	saa := make([]float64, sw*(h+1))
+	sbb := make([]float64, sw*(h+1))
+	sab := make([]float64, sw*(h+1))
+	for y := range h {
+		var ra, rb, raa, rbb, rab float64
+		for x := range w {
+			va, vb := la[y*w+x], lb[y*w+x]
+			ra += va
+			rb += vb
+			raa += va * va
+			rbb += vb * vb
+			rab += va * vb
+			i := (y+1)*sw + x + 1
+			up := y*sw + x + 1
+			sa[i] = sa[up] + ra
+			sb[i] = sb[up] + rb
+			saa[i] = saa[up] + raa
+			sbb[i] = sbb[up] + rbb
+			sab[i] = sab[up] + rab
+		}
+	}
+	box := func(t []float64, x0, y0, x1, y1 int) float64 {
+		return t[y1*sw+x1] - t[y0*sw+x1] - t[y1*sw+x0] + t[y0*sw+x0]
+	}
 
 	const l = 255.0
 	c1 := (0.01 * l) * (0.01 * l)
 	c2 := (0.03 * l) * (0.03 * l)
-	numerator := (2*meanA*meanB + c1) * (2*cov + c2)
-	denominator := (meanA*meanA + meanB*meanB + c1) * (varA + varB + c2)
-	if denominator == 0 {
+	n := float64(win * win)
+	var total float64
+	var windows int
+	for y := 0; y+win <= h; y += stride {
+		for x := 0; x+win <= w; x += stride {
+			x1, y1 := x+win, y+win
+			meanA := box(sa, x, y, x1, y1) / n
+			meanB := box(sb, x, y, x1, y1) / n
+			varA := box(saa, x, y, x1, y1)/n - meanA*meanA
+			varB := box(sbb, x, y, x1, y1)/n - meanB*meanB
+			cov := box(sab, x, y, x1, y1)/n - meanA*meanB
+			numerator := (2*meanA*meanB + c1) * (2*cov + c2)
+			denominator := (meanA*meanA + meanB*meanB + c1) * (varA + varB + c2)
+			total += numerator / denominator
+			windows++
+		}
+	}
+	if windows == 0 {
 		return 1
 	}
-	score := numerator / denominator
-	return math.Max(0, math.Min(1, score))
+	return math.Max(0, math.Min(1, total/float64(windows)))
 }
 
 // autoQualityEncode maps a non-lossy format (PNG) to an approximate quality for quantization.

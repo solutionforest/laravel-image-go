@@ -204,6 +204,7 @@ type Image struct {
 	nrgba      *stdimage.NRGBA
 	format     Format
 	quality    int
+	qualitySet bool // Quality/Optimize called; PNG stays lossless until then
 	driver     Driver
 	iccProfile []byte
 	stripICC   bool
@@ -781,13 +782,25 @@ func (img *Image) ToBMP() *Image { img.format = BMP; return img }
 // Quality sets lossy encoding quality (clamped to 1..100).
 func (img *Image) Quality(q int) *Image {
 	img.quality = clampInt(q, 1, 100)
+	img.qualitySet = true
 	return img
+}
+
+// qualityFor returns the quality Bytes/Save/Store use for format. PNG output stays lossless
+// (quality 100) unless Quality or Optimize was called, so the default quality never turns an
+// existing PNG pipeline into a lossy palette PNG.
+func (img *Image) qualityFor(format Format) int {
+	if format == PNG && !img.qualitySet {
+		return 100
+	}
+	return img.quality
 }
 
 // Optimize selects both output format and quality in one call.
 func (img *Image) Optimize(format Format, quality int) *Image {
 	img.format = format
 	img.quality = clampInt(quality, 1, 100)
+	img.qualitySet = true
 	return img
 }
 
@@ -804,9 +817,9 @@ func (img *Image) Encode(format Format, quality int) ([]byte, error) {
 	if format == "" {
 		format = JPEG
 	}
-	// Lossy PNG (q < 100) uses the in-tree perceptual palette quantizer. Images carrying an ICC
-	// profile stay lossless so the profile is never dropped.
-	if format == PNG && quality < 100 && !img.stripICC && len(img.iccProfile) == 0 {
+	// Lossy PNG (q < 100) uses the in-tree perceptual palette quantizer. Images that will be
+	// written with an ICC profile stay lossless so the profile is never dropped.
+	if format == PNG && quality < 100 && (img.stripICC || len(img.iccProfile) == 0) {
 		return encodeIndexedPNG(img.nrgba, paletteSizeForQuality(quality))
 	}
 	data, err := img.driver.Encode(img.nrgba, format, quality)
@@ -838,7 +851,7 @@ func (img *Image) EncodeAuto(format Format, auto AutoQuality) ([]byte, error) {
 
 // Bytes encodes using the currently configured format and quality.
 func (img *Image) Bytes() ([]byte, error) {
-	return img.Encode(img.format, img.quality)
+	return img.Encode(img.format, img.qualityFor(img.format))
 }
 
 // Base64 encodes the image as a Base64 string.
@@ -862,6 +875,9 @@ func (img *Image) DataURI() (string, error) {
 // ThumbHash returns a compact (~25 byte) placeholder hash of the image, scaled to fit within
 // 100x100 first.
 func (img *Image) ThumbHash() []byte {
+	if img.err != nil || img.nrgba == nil {
+		return nil
+	}
 	scaled := img.Clone()
 	w, h := scaledSize(scaled.Width(), scaled.Height(), 100, 100, false)
 	scaled.ScaleDown(w, h)
@@ -875,6 +891,9 @@ func (img *Image) ThumbHashBase64() string {
 
 // ThumbHashDataURI decodes the ThumbHash back into a blurred data:image/png;base64,... placeholder.
 func (img *Image) ThumbHashDataURI() (string, error) {
+	if img.err != nil {
+		return "", img.err
+	}
 	placeholder, err := thumbhash.DecodeImage(img.ThumbHash())
 	if err != nil {
 		return "", newEncodeError(err.Error())
@@ -892,7 +911,7 @@ func (img *Image) Save(filePath string) error {
 	if f, ok := FormatFromPath(filePath); ok {
 		format = f
 	}
-	data, err := img.Encode(format, img.quality)
+	data, err := img.Encode(format, img.qualityFor(format))
 	if err != nil {
 		return err
 	}
@@ -920,7 +939,7 @@ func (img *Image) StoreAs(ctx context.Context, disk *storage.Disk, dir, name str
 	if f, ok := FormatFromPath(name); ok {
 		format = f
 	}
-	data, err := img.Encode(format, img.quality)
+	data, err := img.Encode(format, img.qualityFor(format))
 	if err != nil {
 		return "", err
 	}
