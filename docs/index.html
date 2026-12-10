@@ -30,6 +30,7 @@
       <nav aria-label="Documentation">
         <a href="#quick-start">Quick start</a>
         <a href="#signed-urls">Signed URLs</a>
+        <a href="#parity">Parity</a>
         <a href="#reference">Reference</a>
         <a href="https://github.com/solutionforest/laravel-image-go">GitHub</a>
       </nav>
@@ -109,6 +110,26 @@ app, err := laravel.New(laravel.Options{
         </article>
       </div>
       <p>The route caches derivatives and can return <code>304 Not Modified</code> for matching ETags. With <code>fm=auto</code>, it negotiates the format from the request’s <code>Accept</code> header. Configure your CDN to honor <code>Vary: Accept</code>.</p>
+    </section>
+
+    <section id="parity" aria-labelledby="parity-title">
+      <h2 id="parity-title">TinyPNG &amp; Cloudflare Images parity</h2>
+      <p>The v0.2 line adds perceptual auto-quality, TinyPNG-class MIT PNG compression, smart cropping, CDN purge tags, and a ThumbHash placeholder generator &mdash; all on the same signed URL contract.</p>
+      <div class="grid">
+        <article>
+          <h3>Perceptual quality</h3>
+          <p><code>q=auto</code>, <code>q=auto:eco</code>, and <code>q=auto:best</code> pick the smallest lossy quality meeting an in-tree windowed SSIM target (<code>auto</code> &ge; 80, <code>auto:eco</code> &ge; 70, <code>auto:best</code> &ge; 88) using a bounded encode search.</p>
+          <pre tabindex="0"><code>t := image.NewTransform().Width(800).AutoQuality(image.AutoQualityEco)</code></pre>
+        </article>
+        <article>
+          <h3>Quantized PNG &amp; smart crop</h3>
+          <p>PNG is palette-quantized only when <code>q</code> is set below 100 (or <code>q=auto*</code>), with per-entry alpha and best-compression DEFLATE. <code>pos=smart</code> chooses a saliency focal point and <code>trim</code> removes a uniform border before resizing.</p>
+        </article>
+        <article>
+          <h3>CDN tags &amp; ThumbHash</h3>
+          <p>Set <code>IMAGE_CACHE_TAGS=true</code> to emit <code>Cache-Tag</code> and <code>Surrogate-Key</code> on <code>200</code>/<code>304</code> so a CDN purges every variant of one source in a single call. <code>ThumbHash()</code> / <code>ThumbHashDataURI()</code> return a ~25-byte LQIP for zero-layout-shift previews.</p>
+        </article>
+      </div>
     </section>
 
     <section id="libvips" aria-labelledby="libvips-title">

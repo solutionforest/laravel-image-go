@@ -1,6 +1,7 @@
 package image
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	stdimage "image"
 	"image/color"
+	"image/png"
 	"io"
 	"math"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
+	"go.n16f.net/thumbhash"
 )
 
 const (
@@ -59,6 +62,8 @@ var (
 	BottomLeft = Position{name: "bottom-left", focalX: 0, focalY: 100}
 	// BottomRight anchors at (100%, 100%).
 	BottomRight = Position{name: "bottom-right", focalX: 100, focalY: 100}
+	// Smart selects a content-aware saliency focal point at crop time (pos=smart).
+	Smart = Position{name: "smart"}
 )
 
 // Focal creates a focal position from normalized coordinates in 0.0..1.0.
@@ -70,6 +75,9 @@ func Focal(x, y float64) Position {
 
 // Ratios returns normalized (fx, fy) in 0.0..1.0.
 func (p Position) Ratios() (fx, fy float64) {
+	if p.name == "smart" {
+		return 0.5, 0.5
+	}
 	if !p.custom && p.name == "" {
 		return 0.5, 0.5
 	}
@@ -114,6 +122,8 @@ func ParsePosition(s string) (Position, error) {
 		return BottomLeft, nil
 	case "bottom-right":
 		return BottomRight, nil
+	case "smart":
+		return Smart, nil
 	}
 	xs, ys, ok := strings.Cut(trimmed, ",")
 	if !ok {
@@ -194,6 +204,7 @@ type Image struct {
 	nrgba      *stdimage.NRGBA
 	format     Format
 	quality    int
+	qualitySet bool // Quality/Optimize called; PNG stays lossless until then
 	driver     Driver
 	iccProfile []byte
 	stripICC   bool
@@ -477,6 +488,9 @@ func (img *Image) CoverAt(width, height int, pos Position) *Image {
 		resized = resizeNRGBA(img.nrgba, scaledW, scaledH)
 	}
 	fx, fy := pos.Ratios()
+	if pos.name == "smart" {
+		fx, fy = smartFocal(resized)
+	}
 	x := clampInt(int(math.Round(float64(scaledW-dstW)*fx)), 0, scaledW-dstW)
 	y := clampInt(int(math.Round(float64(scaledH-dstH)*fy)), 0, scaledH-dstH)
 	img.nrgba = cropNRGBA(resized, dstW, dstH, x, y)
@@ -523,6 +537,17 @@ func (img *Image) Crop(width, height, x, y int) *Image {
 	cw := clampInt(width, 1, srcW-cx)
 	ch := clampInt(height, 1, srcH-cy)
 	img.nrgba = cropNRGBA(img.nrgba, cw, ch, cx, cy)
+	return img
+}
+
+// Trim removes a uniform border (solid colour or transparency) around the edges. tolerance is
+// 1..100 and scales the per-channel difference allowed between a border pixel and the edge colour.
+// A fully uniform image is left unchanged.
+func (img *Image) Trim(tolerance int) *Image {
+	if img.err != nil {
+		return img
+	}
+	img.nrgba = trimNRGBA(img.nrgba, tolerance)
 	return img
 }
 
@@ -757,13 +782,25 @@ func (img *Image) ToBMP() *Image { img.format = BMP; return img }
 // Quality sets lossy encoding quality (clamped to 1..100).
 func (img *Image) Quality(q int) *Image {
 	img.quality = clampInt(q, 1, 100)
+	img.qualitySet = true
 	return img
+}
+
+// qualityFor returns the quality Bytes/Save/Store use for format. PNG output stays lossless
+// (quality 100) unless Quality or Optimize was called, so the default quality never turns an
+// existing PNG pipeline into a lossy palette PNG.
+func (img *Image) qualityFor(format Format) int {
+	if format == PNG && !img.qualitySet {
+		return 100
+	}
+	return img.quality
 }
 
 // Optimize selects both output format and quality in one call.
 func (img *Image) Optimize(format Format, quality int) *Image {
 	img.format = format
 	img.quality = clampInt(quality, 1, 100)
+	img.qualitySet = true
 	return img
 }
 
@@ -780,6 +817,11 @@ func (img *Image) Encode(format Format, quality int) ([]byte, error) {
 	if format == "" {
 		format = JPEG
 	}
+	// Lossy PNG (q < 100) uses the in-tree perceptual palette quantizer. Images that will be
+	// written with an ICC profile stay lossless so the profile is never dropped.
+	if format == PNG && quality < 100 && (img.stripICC || len(img.iccProfile) == 0) {
+		return encodeIndexedPNG(img.nrgba, paletteSizeForQuality(quality))
+	}
 	data, err := img.driver.Encode(img.nrgba, format, quality)
 	if err != nil {
 		return nil, err
@@ -790,9 +832,26 @@ func (img *Image) Encode(format Format, quality int) ([]byte, error) {
 	return data, nil
 }
 
+// EncodeAuto encodes the image at a perceptual auto-quality tier (q=auto*). Lossy formats run a
+// bounded binary search over an in-tree SSIM proxy; PNG selects a palette quality instead.
+func (img *Image) EncodeAuto(format Format, auto AutoQuality) ([]byte, error) {
+	if img.err != nil {
+		return nil, img.err
+	}
+	if format == "" {
+		format = img.format
+	}
+	if !supportsQualitySearch(format) {
+		return img.Encode(format, autoQualityPaletteQuality(auto))
+	}
+	return searchQuality(img.nrgba, auto.Target(), func(quality int) ([]byte, error) {
+		return img.Encode(format, quality)
+	})
+}
+
 // Bytes encodes using the currently configured format and quality.
 func (img *Image) Bytes() ([]byte, error) {
-	return img.Encode(img.format, img.quality)
+	return img.Encode(img.format, img.qualityFor(img.format))
 }
 
 // Base64 encodes the image as a Base64 string.
@@ -813,13 +872,46 @@ func (img *Image) DataURI() (string, error) {
 	return "data:" + img.format.MimeType() + ";base64," + b64, nil
 }
 
+// ThumbHash returns a compact (~25 byte) placeholder hash of the image, scaled to fit within
+// 100x100 first.
+func (img *Image) ThumbHash() []byte {
+	if img.err != nil || img.nrgba == nil {
+		return nil
+	}
+	scaled := img.Clone()
+	w, h := scaledSize(scaled.Width(), scaled.Height(), 100, 100, false)
+	scaled.ScaleDown(w, h)
+	return thumbhash.EncodeImage(scaled.nrgba)
+}
+
+// ThumbHashBase64 returns the Base64 encoding of ThumbHash, suitable for inline embedding.
+func (img *Image) ThumbHashBase64() string {
+	return base64.StdEncoding.EncodeToString(img.ThumbHash())
+}
+
+// ThumbHashDataURI decodes the ThumbHash back into a blurred data:image/png;base64,... placeholder.
+func (img *Image) ThumbHashDataURI() (string, error) {
+	if img.err != nil {
+		return "", img.err
+	}
+	placeholder, err := thumbhash.DecodeImage(img.ThumbHash())
+	if err != nil {
+		return "", newEncodeError(err.Error())
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, placeholder); err != nil {
+		return "", newEncodeError(err.Error())
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
 // Save encodes and writes the image to a local path (infers format from path extension when valid).
 func (img *Image) Save(filePath string) error {
 	format := img.format
 	if f, ok := FormatFromPath(filePath); ok {
 		format = f
 	}
-	data, err := img.Encode(format, img.quality)
+	data, err := img.Encode(format, img.qualityFor(format))
 	if err != nil {
 		return err
 	}
@@ -847,7 +939,7 @@ func (img *Image) StoreAs(ctx context.Context, disk *storage.Disk, dir, name str
 	if f, ok := FormatFromPath(name); ok {
 		format = f
 	}
-	data, err := img.Encode(format, img.quality)
+	data, err := img.Encode(format, img.qualityFor(format))
 	if err != nil {
 		return "", err
 	}
@@ -1161,4 +1253,110 @@ func joinStoragePath(dir, name string) string {
 		return name
 	}
 	return path.Join(dir, name)
+}
+
+// trimThreshold converts a 1..100 tolerance into a per-channel difference.
+func trimThreshold(tolerance int) uint8 {
+	return uint8(clampInt(tolerance, 0, 100) * 255 / 100)
+}
+
+func pixelMatchesNRGBA(p, ref color.NRGBA, threshold uint8) bool {
+	return absDiff(p.R, ref.R) <= threshold && absDiff(p.G, ref.G) <= threshold &&
+		absDiff(p.B, ref.B) <= threshold && absDiff(p.A, ref.A) <= threshold
+}
+
+func absDiff(a, b uint8) uint8 {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
+// trimNRGBA removes a uniform border around src; a fully uniform image is returned unchanged.
+func trimNRGBA(src *stdimage.NRGBA, tolerance int) *stdimage.NRGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	if w == 0 || h == 0 {
+		return src
+	}
+	ref := src.NRGBAAt(0, 0)
+	threshold := trimThreshold(tolerance)
+	rowMatches := func(y int) bool {
+		for x := range w {
+			if !pixelMatchesNRGBA(src.NRGBAAt(x, y), ref, threshold) {
+				return false
+			}
+		}
+		return true
+	}
+	colMatches := func(x, top, bottom int) bool {
+		for y := top; y <= bottom; y++ {
+			if !pixelMatchesNRGBA(src.NRGBAAt(x, y), ref, threshold) {
+				return false
+			}
+		}
+		return true
+	}
+
+	top := 0
+	for top < h && rowMatches(top) {
+		top++
+	}
+	if top == h {
+		return src
+	}
+	bottom := h - 1
+	for bottom > top && rowMatches(bottom) {
+		bottom--
+	}
+	left := 0
+	for left < w && colMatches(left, top, bottom) {
+		left++
+	}
+	right := w - 1
+	for right > left && colMatches(right, top, bottom) {
+		right--
+	}
+	return cropNRGBA(src, right-left+1, bottom-top+1, left, top)
+}
+
+// smartFocal estimates a saliency focal point from edge energy with a mild centre bias.
+func smartFocal(img *stdimage.NRGBA) (fx, fy float64) {
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	if w < 3 || h < 3 {
+		return 0.5, 0.5
+	}
+	gw, gh := min(w, 48), min(h, 48)
+	luma := make([]float64, gw*gh)
+	for gy := range gh {
+		sy := min(gy*h/gh, h-1)
+		for gx := range gw {
+			sx := min(gx*w/gw, w-1)
+			p := img.NRGBAAt(sx, sy)
+			alpha := float64(p.A) / 255.0
+			value := 0.299*float64(p.R) + 0.587*float64(p.G) + 0.114*float64(p.B)
+			luma[gy*gw+gx] = value * alpha
+		}
+	}
+	at := func(x, y int) float64 { return luma[y*gw+x] }
+	var sumX, sumY, sumWeight float64
+	for gy := 1; gy < gh-1; gy++ {
+		for gx := 1; gx < gw-1; gx++ {
+			gxv := -at(gx-1, gy-1) + at(gx+1, gy-1) - 2*at(gx-1, gy) + 2*at(gx+1, gy) - at(gx-1, gy+1) + at(gx+1, gy+1)
+			gyv := -at(gx-1, gy-1) + at(gx-1, gy+1) - 2*at(gx, gy-1) + 2*at(gx, gy+1) - at(gx+1, gy-1) + at(gx+1, gy+1)
+			energy := math.Hypot(gxv, gyv)
+			nx := float64(gx) / float64(gw)
+			ny := float64(gy) / float64(gh)
+			centerBias := 1 - 0.3*math.Min(1, math.Hypot(nx-0.5, ny-0.5)*2)
+			weight := energy * centerBias
+			if weight > 0 {
+				sumX += nx * weight
+				sumY += ny * weight
+				sumWeight += weight
+			}
+		}
+	}
+	if sumWeight <= 1e-9 {
+		return 0.5, 0.5
+	}
+	return math.Max(0, math.Min(1, sumX/sumWeight)), math.Max(0, math.Min(1, sumY/sumWeight))
 }

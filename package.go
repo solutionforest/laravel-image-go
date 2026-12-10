@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +71,9 @@ type Config struct {
 	MaxFrames int
 	// Driver overrides the default PureGoDriver (optional).
 	Driver Driver
+	// CacheTags emits deterministic CDN purge headers Cache-Tag and Surrogate-Key
+	// (IMAGE_CACHE_TAGS, default false).
+	CacheTags bool
 }
 
 // DefaultConfig returns safe production defaults.
@@ -191,6 +195,7 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 	cfg.MemCacheBytes = int64(env.Int("IMAGE_MEMORY_CACHE_BYTES", 0))
 	cfg.StripICC = env.Bool("IMAGE_STRIP_ICC", cfg.StripICC)
 	cfg.MaxFrames = env.Int("IMAGE_MAX_FRAMES", cfg.MaxFrames)
+	cfg.CacheTags = env.Bool("IMAGE_CACHE_TAGS", cfg.CacheTags)
 
 	// Driver selection (IMAGE_DRIVER, default "pure"). The vips driver is only compiled in
 	// behind the `vips` build tag; selecting it without it fails here at boot instead of
@@ -462,6 +467,15 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if outQuality == 0 {
 		outQuality = m.cfg.Quality
 	}
+	autoQuality := transform.AutoQualityMode()
+	qualityKey := strconv.Itoa(outQuality)
+	if autoQuality != "" {
+		qualityKey = string(autoQuality)
+	}
+	cacheTags := ""
+	if m.cfg.CacheTags {
+		cacheTags = cacheTagValue(sourcePath)
+	}
 
 	sourceDisk := m.resolveDisk(r, m.cfg.SourceDisk)
 	mem, meta := m.memCache()
@@ -490,7 +504,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	}
 
 	stripICC := transform.EffectiveStripICC(m.cfg.StripICC)
-	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, outQuality, stripICC)
+	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, qualityKey, stripICC)
 	cacheDisk := m.resolveDisk(r, m.cfg.CacheDisk)
 	cacheRoot := strings.Trim(m.cfg.CachePath, "/")
 	aliasPath := fmt.Sprintf("%s/%s/%s.alias", cacheRoot, sourcePath, keyHash)
@@ -503,10 +517,10 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	}
 	etag := `W/"` + served.hash + `"`
 	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
-		return m.notModifiedResponse(etag, varyAccept, maxAge)
+		return m.notModifiedResponse(etag, varyAccept, maxAge, cacheTags)
 	}
 	if data, ok := cachedDerivative(r, mem, cacheDisk, derivativeFile(cacheRoot, sourcePath, served)); ok {
-		return m.buildResponse(data, served.format, etag, varyAccept, maxAge)
+		return m.buildResponse(data, served.format, etag, varyAccept, maxAge, cacheTags)
 	}
 
 	// Singleflight deduplication per negotiated key. The shared work must not inherit the
@@ -609,7 +623,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		// real format, and record an alias on the negotiated key for warm requests.
 		serveHash := keyHash
 		if serveFormat != outFormat {
-			serveHash = cacheHash(sourcePath, size, modUnix, &transform, serveFormat, outQuality, stripICC)
+			serveHash = cacheHash(sourcePath, size, modUnix, &transform, serveFormat, qualityKey, stripICC)
 		}
 		targetFile := derivativeFile(cacheRoot, sourcePath, derivativeAlias{format: serveFormat, hash: serveHash})
 		if serveHash != keyHash {
@@ -679,7 +693,16 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			if stripICC {
 				processed.StripICC()
 			}
-			encoded, encErr = processed.Encode(serveFormat, outQuality)
+			switch {
+			case autoQuality != "":
+				encoded, encErr = processed.EncodeAuto(serveFormat, autoQuality)
+			case serveFormat == PNG && transform.OutputQuality() == 0:
+				// PNG is palette-quantized only when the URL asks for it (q=1..99 or q=auto*);
+				// the configured default quality never makes PNG output lossy.
+				encoded, encErr = processed.Encode(serveFormat, 100)
+			default:
+				encoded, encErr = processed.Encode(serveFormat, outQuality)
+			}
 		}
 		if encErr != nil {
 			return nil, encErr
@@ -704,7 +727,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if !ok {
 		return web.Fail(ErrEncode)
 	}
-	return m.buildResponse(result.data, result.format, `W/"`+result.hash+`"`, varyAccept, maxAge)
+	return m.buildResponse(result.data, result.format, `W/"`+result.hash+`"`, varyAccept, maxAge, cacheTags)
 }
 
 // derivativeResult is the encoded derivative plus the effective format and cache key it was
@@ -796,7 +819,7 @@ func cachedDerivative(ctx context.Context, mem *lruCache, cacheDisk *storage.Dis
 	return nil, false
 }
 
-func (m *Manager) notModifiedResponse(etag string, varyAccept bool, maxAge int) *web.Response {
+func (m *Manager) notModifiedResponse(etag string, varyAccept bool, maxAge int, cacheTags string) *web.Response {
 	resp := web.NoContent().
 		WithStatus(http.StatusNotModified).
 		WithHeader("ETag", etag).
@@ -804,10 +827,13 @@ func (m *Manager) notModifiedResponse(etag string, varyAccept bool, maxAge int) 
 	if varyAccept {
 		resp = resp.WithHeader("Vary", "Accept")
 	}
+	if cacheTags != "" {
+		resp = resp.WithHeader("Cache-Tag", cacheTags).WithHeader("Surrogate-Key", cacheTags)
+	}
 	return resp
 }
 
-func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool, maxAge int) *web.Response {
+func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool, maxAge int, cacheTags string) *web.Response {
 	h := make(http.Header)
 	h.Set("Content-Type", format.MimeType())
 	h.Set("ETag", etag)
@@ -815,6 +841,10 @@ func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAcc
 	h.Set("X-Content-Type-Options", "nosniff")
 	if varyAccept {
 		h.Set("Vary", "Accept")
+	}
+	if cacheTags != "" {
+		h.Set("Cache-Tag", cacheTags)
+		h.Set("Surrogate-Key", cacheTags)
 	}
 	return &web.Response{
 		Status: http.StatusOK,
@@ -850,7 +880,13 @@ func (m *Manager) memCache() (*lruCache, *metaCache) {
 	return m.mem, m.meta
 }
 
-func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, quality int, stripICC bool) string {
+// cacheTagValue builds the deterministic CDN purge tag for a source path: img,img:<sha256-prefix>.
+func cacheTagValue(sourcePath string) string {
+	digest := sha256.Sum256([]byte(sourcePath))
+	return "img,img:" + hex.EncodeToString(digest[:8])
+}
+
+func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, qualityKey string, stripICC bool) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(sourcePath))
 	_, _ = h.Write([]byte{0})
@@ -861,7 +897,7 @@ func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Form
 	_, _ = h.Write([]byte(t.CacheQuery()))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(format))
-	_, _ = h.Write([]byte{byte(quality)})
+	_, _ = h.Write([]byte(qualityKey))
 	if stripICC {
 		_, _ = h.Write([]byte{1})
 	} else {

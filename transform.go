@@ -53,7 +53,7 @@ func ParseFit(s string) (Fit, error) {
 type Transform struct {
 	width            int
 	height           int
-	dpr              int
+	dpr              uint8
 	fit              Fit
 	position         Position
 	crop             *CropRect
@@ -66,10 +66,12 @@ type Transform struct {
 	gammaHundredths  int // 10..1000; 0 or 100 means identity
 	saturation       int
 	blur             int
-	pixelate         int
+	pixelate         uint8
 	filters          []Filter
 	format           OutputFormat
-	quality          int
+	quality          uint8
+	autoQuality      uint8 // 0 unset, 1 eco, 2 standard, 3 best
+	trimTolerance    int16 // 0 unset, -1 trim=true default, otherwise 1..100
 	stripICCOverride *bool // nil = unset; otherwise icc=strip (true) / icc=keep (false)
 	animFirst        bool  // anim=first
 	expiresAt        int64 // optional unix expiry bound into the HMAC (exp); 0 means unset
@@ -99,7 +101,7 @@ func (t Transform) Height(h int) Transform {
 // DPR sets the device pixel ratio in 1..4 (dpr).
 func (t Transform) DPR(dpr int) Transform {
 	if dpr > 1 {
-		t.dpr = dpr
+		t.dpr = uint8(dpr)
 	} else {
 		t.dpr = 0
 	}
@@ -129,6 +131,18 @@ func (t Transform) Crop(w, h, x, y int) Transform {
 func (t Transform) Background(bg Background) Transform {
 	cp := bg
 	t.background = &cp
+	return t
+}
+
+// Trim auto-trims a solid border or whitespace with the given tolerance 1..100 (trim).
+func (t Transform) Trim(tolerance int) Transform {
+	t.trimTolerance = int16(clampInt(tolerance, 1, 100))
+	return t
+}
+
+// TrimAuto auto-trims with the default tolerance (trim=true).
+func (t Transform) TrimAuto() Transform {
+	t.trimTolerance = -1
 	return t
 }
 
@@ -187,7 +201,7 @@ func (t Transform) Blur(amount int) Transform {
 
 // Pixelate sets mosaic block size 1..100 (pixelate).
 func (t Transform) Pixelate(size int) Transform {
-	t.pixelate = max(0, size)
+	t.pixelate = uint8(clampInt(size, 0, 100))
 	return t
 }
 
@@ -213,7 +227,15 @@ func (t Transform) AutoFormat() Transform {
 
 // Quality sets lossy encoding quality 1..100 (q).
 func (t Transform) Quality(q int) Transform {
-	t.quality = q
+	t.quality = uint8(clampInt(q, 0, 255))
+	t.autoQuality = 0
+	return t
+}
+
+// AutoQuality selects perceptual auto-quality (q=auto, q=auto:eco, q=auto:best).
+func (t Transform) AutoQuality(auto AutoQuality) Transform {
+	t.autoQuality = autoQualityBits(auto)
+	t.quality = 0
 	return t
 }
 
@@ -230,7 +252,22 @@ func (t Transform) ExplicitFormat() (Format, bool) {
 }
 
 // OutputQuality returns the configured URL q= setting (0 if unset).
-func (t Transform) OutputQuality() int { return t.quality }
+func (t Transform) OutputQuality() int { return int(t.quality) }
+
+// AutoQualityMode returns the configured perceptual auto-quality tier (empty if unset).
+func (t Transform) AutoQualityMode() AutoQuality { return autoQualityString(t.autoQuality) }
+
+// TrimTolerance returns the trim tolerance and whether trim was requested.
+func (t Transform) TrimTolerance() (int, bool) {
+	switch {
+	case t.trimTolerance == 0:
+		return 0, false
+	case t.trimTolerance < 0:
+		return 10, true
+	default:
+		return int(t.trimTolerance), true
+	}
+}
 
 // StripICC drops the ICC profile from output (icc=strip); pass false for icc=keep.
 func (t Transform) StripICC(strip bool) Transform {
@@ -261,11 +298,11 @@ func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 func (t Transform) IsIdentity() bool {
 	return t.width == 0 && t.height == 0 && t.dpr <= 1 &&
 		(t.fit == "" || t.fit == FitScaleDown) && t.position.IsCenter() &&
-		t.crop == nil && t.background == nil && t.rotate == 0 && t.flip == "" &&
+		t.crop == nil && t.trimTolerance == 0 && t.background == nil && t.rotate == 0 && t.flip == "" &&
 		t.sharpen == 0 && t.contrast == 0 && t.brightness == 0 &&
 		(t.gammaHundredths == 0 || t.gammaHundredths == 100) &&
 		t.saturation == 0 && t.blur == 0 && t.pixelate == 0 && len(t.filters) == 0 &&
-		t.format == "" && t.quality == 0 && !t.animFirst
+		t.format == "" && t.quality == 0 && t.autoQuality == 0 && !t.animFirst
 }
 
 // ExpiresAt sets the signed URL expiry as a unix timestamp (exp), or clears it when unix is 0.
@@ -303,7 +340,7 @@ func (t Transform) queryWith(includeExp bool) string {
 		push("h", strconv.Itoa(t.height))
 	}
 	if t.dpr > 1 {
-		push("dpr", strconv.Itoa(t.dpr))
+		push("dpr", strconv.Itoa(int(t.dpr)))
 	}
 	if t.fit != "" && t.fit != FitScaleDown {
 		push("fit", string(t.fit))
@@ -313,6 +350,11 @@ func (t Transform) queryWith(includeExp bool) string {
 	}
 	if t.crop != nil {
 		push("crop", t.crop.String())
+	}
+	if t.trimTolerance < 0 {
+		push("trim", "true")
+	} else if t.trimTolerance > 0 {
+		push("trim", strconv.Itoa(int(t.trimTolerance)))
 	}
 	if t.background != nil {
 		push("bg", t.background.String())
@@ -342,7 +384,7 @@ func (t Transform) queryWith(includeExp bool) string {
 		push("blur", strconv.Itoa(t.blur))
 	}
 	if t.pixelate > 0 {
-		push("pixelate", strconv.Itoa(t.pixelate))
+		push("pixelate", strconv.Itoa(int(t.pixelate)))
 	}
 	if len(t.filters) > 0 {
 		names := make([]string, len(t.filters))
@@ -355,7 +397,10 @@ func (t Transform) queryWith(includeExp bool) string {
 		push("fm", string(t.format))
 	}
 	if t.quality > 0 {
-		push("q", strconv.Itoa(t.quality))
+		push("q", strconv.Itoa(int(t.quality)))
+	}
+	if t.autoQuality != 0 {
+		push("q", string(autoQualityString(t.autoQuality)))
 	}
 	if t.stripICCOverride != nil {
 		if *t.stripICCOverride {
@@ -376,7 +421,7 @@ func (t Transform) queryWith(includeExp bool) string {
 
 // paramOrder is the canonical serialization order shared with solutionforest/laravel-image-rust.
 var paramOrder = []string{
-	"w", "h", "dpr", "fit", "pos", "crop", "bg", "rot", "flip", "sharpen",
+	"w", "h", "dpr", "fit", "pos", "crop", "trim", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
 	"filter", "fm", "q", "icc", "anim", "exp",
 }
@@ -532,7 +577,7 @@ func applyParam(t *Transform, key, val string) error {
 			return newInvalidParamError("dpr must be between 1 and 4")
 		}
 		if v > 1 {
-			t.dpr = v
+			t.dpr = uint8(v)
 		}
 	case "fit":
 		f, err := ParseFit(val)
@@ -552,6 +597,12 @@ func applyParam(t *Transform, key, val string) error {
 			return err
 		}
 		t.crop = &r
+	case "trim":
+		tolerance, err := parseTrimTolerance(val)
+		if err != nil {
+			return err
+		}
+		t.trimTolerance = tolerance
 	case "bg":
 		bg, err := ParseBackground(val)
 		if err != nil {
@@ -614,7 +665,7 @@ func applyParam(t *Transform, key, val string) error {
 		if err != nil || v < 1 || v > 100 {
 			return newInvalidParamError("pixelate must be between 1 and 100")
 		}
-		t.pixelate = v
+		t.pixelate = uint8(v)
 	case "filter":
 		for part := range strings.SplitSeq(val, ",") {
 			if strings.TrimSpace(part) == "" {
@@ -635,11 +686,17 @@ func applyParam(t *Transform, key, val string) error {
 		}
 		t.format = fm
 	case "q":
+		if auto, ok := parseAutoQuality(val); ok {
+			t.autoQuality = autoQualityBits(auto)
+			t.quality = 0
+			break
+		}
 		v, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || v < 1 || v > 100 {
-			return newInvalidParamError("q must be between 1 and 100")
+			return newInvalidParamError("q must be between 1 and 100, or auto/auto:eco/auto:best")
 		}
-		t.quality = v
+		t.quality = uint8(v)
+		t.autoQuality = 0
 	case "icc":
 		switch strings.ToLower(strings.TrimSpace(val)) {
 		case "strip":
@@ -725,7 +782,7 @@ func ParsePresets(raw string) (Presets, error) {
 
 // Validate checks dimension, DPR, quality, and pixel guardrails against cfg.
 func (t Transform) Validate(cfg Config) error {
-	dpr := max(1, t.dpr)
+	dpr := max(1, int(t.dpr))
 	if dpr > 4 {
 		return newInvalidParamError("dpr must be between 1 and 4")
 	}
@@ -786,7 +843,7 @@ func (t Transform) decodeHint() (width, height int, ok bool) {
 		return 0, 0, false
 	}
 
-	dpr := max(1, t.dpr)
+	dpr := max(1, int(t.dpr))
 	width = t.width * dpr
 	height = t.height * dpr
 	if width == 0 && height == 0 {
@@ -838,6 +895,10 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 	if t.crop != nil {
 		img.Crop(t.crop.Width, t.crop.Height, t.crop.X, t.crop.Y)
 	}
+	// 1b. Auto-trim a uniform border before resize/cover.
+	if tolerance, ok := t.TrimTolerance(); ok {
+		img.Trim(tolerance)
+	}
 	// 2a. Arbitrary rotation & flips happen before the resize (canvas grows with the angle).
 	if !rightAngle && t.rotate != 0 {
 		img.Rotate(t.rotate, bg)
@@ -847,7 +908,7 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 	}
 
 	// 3. Resize / Fit (with DPR)
-	dpr := max(1, t.dpr)
+	dpr := max(1, int(t.dpr))
 	targetW := t.width * dpr
 	targetH := t.height * dpr
 	if swapDims {
@@ -904,7 +965,7 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 		img.Sharpen(t.sharpen)
 	}
 	if t.pixelate > 0 {
-		img.Pixelate(t.pixelate)
+		img.Pixelate(int(t.pixelate))
 	}
 	for _, f := range t.filters {
 		img.Filter(f)
