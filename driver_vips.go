@@ -451,8 +451,13 @@ func (VipsDriver) TrimBorder(img *stdimage.NRGBA, tolerance int) (*stdimage.NRGB
 	if width <= 1 && height <= 1 {
 		return nil, false
 	}
-	if width >= b.Dx() || height >= b.Dy() {
+	// Only skip the crop when libvips found nothing to trim on either axis; a border on one axis
+	// only (for example letterbox bars) must still be removed.
+	if width >= b.Dx() && height >= b.Dy() {
 		return img, true
+	}
+	if left < 0 || top < 0 || left+width > b.Dx() || top+height > b.Dy() {
+		return nil, false
 	}
 	return cropNRGBA(img, width, height, left, top), true
 }

@@ -444,4 +444,24 @@ func TestVipsSmartCropAndTrimConformance(t *testing.T) {
 	if vw != pw || vh != ph {
 		t.Fatalf("vips find_trim = %dx%d, want %dx%d (pure geometry)", vw, vh, pw, ph)
 	}
+
+	// Letterbox bars (border on one axis only) must still be trimmed by both drivers.
+	letterbox := borderedNRGBA(200, 200, 20)
+	full := borderedNRGBA(200, 160, 0)
+	for y := range 160 {
+		copy(letterbox.Pix[(y+20)*letterbox.Stride:(y+21)*letterbox.Stride], full.Pix[y*full.Stride:(y+1)*full.Stride])
+	}
+	letterboxSrc := pngAt(letterbox)
+	for _, tc := range []struct {
+		name   string
+		driver image.Driver
+	}{{"pure", image.PureGoDriver{}}, {"vips", driver}} {
+		img, decErr := image.FromBytesWithDriver(letterboxSrc, 1_000_000, tc.driver)
+		if decErr != nil {
+			t.Fatalf("%s decode: %v", tc.name, decErr)
+		}
+		if w, h := img.Trim(10).Dimensions(); w != 200 || h != 160 {
+			t.Fatalf("%s letterbox trim = %dx%d, want 200x160", tc.name, w, h)
+		}
+	}
 }
