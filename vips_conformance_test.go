@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	stdimage "image"
+	stdcolor "image/color"
 	"image/jpeg"
 	"math"
 	"net/http"
@@ -364,5 +365,83 @@ func TestVipsDropsCMYKICCProfile(t *testing.T) {
 				t.Fatalf("vips %s output PSNR = %.1f dB, want >= 25 dB", tc.name, got)
 			}
 		})
+	}
+}
+
+// borderedNRGBA builds a solid-black border around a clearly different inner gradient.
+func borderedNRGBA(width, height, border int) *stdimage.NRGBA {
+	img := stdimage.NewNRGBA(stdimage.Rect(0, 0, width, height))
+	for y := range height {
+		for x := range width {
+			if x < border || y < border || x >= width-border || y >= height-border {
+				img.SetNRGBA(x, y, stdcolor.NRGBA{A: 255})
+				continue
+			}
+			r := uint8(max(60, (x-border)*255/(width-2*border)))
+			g := uint8(max(60, (y-border)*255/(height-2*border)))
+			img.SetNRGBA(x, y, stdcolor.NRGBA{R: r, G: g, B: 200, A: 255})
+		}
+	}
+	return img
+}
+
+// TestVipsSmartCropAndTrimConformance checks that the libvips driver uses its own smartcrop and
+// find_trim while still producing the geometry the URL contract expects.
+func TestVipsSmartCropAndTrimConformance(t *testing.T) {
+	driver, err := image.NewVipsDriver()
+	if err != nil {
+		t.Fatalf("NewVipsDriver: %v", err)
+	}
+	if _, ok := driver.(image.SmartCropper); !ok {
+		t.Fatal("vips driver does not implement SmartCropper")
+	}
+	if _, ok := driver.(image.BorderTrimmer); !ok {
+		t.Fatal("vips driver does not implement BorderTrimmer")
+	}
+
+	pngAt := func(img *stdimage.NRGBA) []byte {
+		data, encErr := image.FromNRGBA(img, image.PNG).Encode(image.PNG, 100)
+		if encErr != nil {
+			t.Fatalf("encode png: %v", encErr)
+		}
+		return data
+	}
+
+	smartSrc := pngAt(conformanceGradient(320, 240))
+	pureSmart, err := image.FromBytesWithDriver(smartSrc, 1_000_000, image.PureGoDriver{})
+	if err != nil {
+		t.Fatalf("pure decode: %v", err)
+	}
+	vipsSmart, err := image.FromBytesWithDriver(smartSrc, 1_000_000, driver)
+	if err != nil {
+		t.Fatalf("vips decode: %v", err)
+	}
+	pureCover := pureSmart.CoverAt(200, 160, image.Smart)
+	vipsCover := vipsSmart.CoverAt(200, 160, image.Smart)
+	if w, h := pureCover.Dimensions(); w != 200 || h != 160 {
+		t.Fatalf("pure smart cover = %dx%d, want 200x160", w, h)
+	}
+	if w, h := vipsCover.Dimensions(); w != 200 || h != 160 {
+		t.Fatalf("vips smart cover = %dx%d, want 200x160", w, h)
+	}
+
+	trimSrc := pngAt(borderedNRGBA(200, 160, 20))
+	pureTrimImg, err := image.FromBytesWithDriver(trimSrc, 1_000_000, image.PureGoDriver{})
+	if err != nil {
+		t.Fatalf("pure decode: %v", err)
+	}
+	vipsTrimImg, err := image.FromBytesWithDriver(trimSrc, 1_000_000, driver)
+	if err != nil {
+		t.Fatalf("vips decode: %v", err)
+	}
+	pureTrim := pureTrimImg.Trim(10)
+	vipsTrim := vipsTrimImg.Trim(10)
+	pw, ph := pureTrim.Dimensions()
+	vw, vh := vipsTrim.Dimensions()
+	if pw != 160 || ph != 120 {
+		t.Fatalf("pure trim = %dx%d, want 160x120", pw, ph)
+	}
+	if vw != pw || vh != ph {
+		t.Fatalf("vips find_trim = %dx%d, want %dx%d (pure geometry)", vw, vh, pw, ph)
 	}
 }

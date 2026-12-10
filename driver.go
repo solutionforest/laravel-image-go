@@ -74,6 +74,20 @@ type CoverHintedDecoder interface {
 	DecodeWithCoverHint(data []byte, maxPixels uint64, targetWidth, targetHeight int) (*DecodedImage, error)
 }
 
+// SmartCropper is an optional Driver capability for content-aware cover crops (pos=smart). A
+// backend such as libvips can use its own attention crop; it returns done=false to fall back to
+// the in-tree saliency focal point. The returned image must be exactly width x height.
+type SmartCropper interface {
+	SmartCrop(img *stdimage.NRGBA, width, height int) (*stdimage.NRGBA, bool)
+}
+
+// BorderTrimmer is an optional Driver capability for auto-trim (trim=...). A backend such as
+// libvips can use its own trim; it returns done=false to fall back to the in-tree edge scanner.
+// tolerance is the URL tolerance (1..100). A fully uniform image must be returned unchanged.
+type BorderTrimmer interface {
+	TrimBorder(img *stdimage.NRGBA, tolerance int) (*stdimage.NRGBA, bool)
+}
+
 // decodeWithDriver decodes through the best matching hint capability when the driver supports it
 // and a target hint is present; otherwise it falls back to the plain Decode.
 func decodeWithDriver(driver Driver, data []byte, maxPixels uint64, targetWidth, targetHeight int, cover bool) (*DecodedImage, error) {

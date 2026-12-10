@@ -256,13 +256,16 @@ go run . image:clear photos/hero.jpg   # Clear derivatives for a specific image 
 // Perceptual auto-quality: smallest quality meeting the tier's perceptual target.
 t := image.NewTransform().Width(800).Fit(image.FitCover).AutoQuality(image.AutoQualityEco)
 
-// Smart attention crop and auto-trim run before the resize/cover step.
+// Smart attention crop and auto-trim run before the resize/cover step. With the libvips driver
+// (IMAGE_DRIVER=vips) they use libvips' native smartcrop (attention) and find_trim; the pure
+// driver uses the in-tree saliency focal point and edge scanner.
 smart := image.NewTransform().Width(400).Height(400).Fit(image.FitCover).Position(image.Smart)
 trimmed := image.NewTransform().Width(300).Trim(25)
 
-// PNG is palette-quantized (per-entry alpha, best-compression DEFLATE) only when a quality below
-// 100 is requested: q=1..99 or q=auto* in the URL, or Quality()/Encode() in code. Without one,
-// and at q=100, PNG stays 32-bit lossless. PNGs that keep an ICC profile also stay lossless.
+// PNG is palette-quantized (median cut + Floyd–Steinberg dithering for opaque images, per-entry
+// alpha, best-compression DEFLATE) only when a quality below 100 is requested: q=1..99 or q=auto*
+// in the URL, or Quality()/Encode() in code. Without one, and at q=100, PNG stays 32-bit lossless.
+// PNGs that keep an ICC profile also stay lossless.
 thumb, _ := img.Encode(image.PNG, 80)
 
 // ThumbHash LQIP: ~25 bytes, Base64, and a ready-to-use blurred data URI.
@@ -574,6 +577,53 @@ Same machine, same 3000×2000 JPEG, same “cover 400×400 → JPEG q82” workl
 **Reading the numbers:** the Go cold path is now decode-bound — the stdlib `image/jpeg` entropy decode of 6 MP is most of the ~69 ms, and the resample/encode additions are single digits. The AHL-700 target of **Go cold cover ≤ 80 ms is met** (73.2 ms, on par with `imaging`). After the first request the `/img` route serves the cached derivative without decoding (weak `ETag` + disk cache + `singleflight`); set `IMAGE_MEMORY_CACHE_BYTES` to also serve warm derivatives from an in-memory LRU and skip storage round-trips entirely.
 
 For native-code pipelines (`imgproxy`/`imagor` built on `libvips`), the zero-CGO path still trades some decode speed for portable, dependency-free binaries. These are single-machine micro-benchmarks for regression tracking, not absolute server capacity.
+
+### Compression benchmark (`q=auto*`, PNG, JPEG/WebP/AVIF)
+
+Generated deterministically by the gated test [`compression_bench_test.go`](compression_bench_test.go)
+from a 3-image synthetic corpus (a 6 MP photo, a 1440×900 UI screenshot, and a 512×512 transparent
+icon). No third-party images are used, so the corpus is reproducible and licence-clean. Quality is
+the package's **windowed SSIM on a 0–100 scale** (`SSIM × 100`, 8×8 luma windows), measured after
+compositing both the source and the output onto white so a flattened format (JPEG) compares fairly
+with alpha-carrying ones. `q=auto*` rows use WebP.
+
+| Image | Variant | Size (KB) | SSIM ×100 |
+| --- | --- | ---: | ---: |
+| 6 MP photo | PNG lossless | 2696.4 | 100.0 |
+| 6 MP photo | PNG q=80 | 1775.2 | 80.7 |
+| 6 MP photo | JPEG q=85 | 272.8 | 99.6 |
+| 6 MP photo | WebP q=85 | 79.8 | 98.8 |
+| 6 MP photo | AVIF q=85 | 113.0 | 99.6 |
+| 6 MP photo | WebP q=auto:eco | 36.2 | 97.9 |
+| 6 MP photo | WebP q=auto | 38.5 | 98.1 |
+| 6 MP photo | WebP q=auto:best | 47.7 | 98.8 |
+| UI screenshot | PNG lossless | 27.5 | 100.0 |
+| UI screenshot | PNG q=80 | 4.8 | 99.9 |
+| UI screenshot | JPEG q=85 | 65.9 | 99.9 |
+| UI screenshot | WebP q=85 | 12.6 | 99.5 |
+| UI screenshot | AVIF q=85 | 4.9 | 100.0 |
+| UI screenshot | WebP q=auto:eco | 9.2 | 99.4 |
+| UI screenshot | WebP q=auto | 9.2 | 99.4 |
+| UI screenshot | WebP q=auto:best | 9.2 | 99.4 |
+| transparent icon | PNG lossless | 15.6 | 100.0 |
+| transparent icon | PNG q=80 | 2.9 | 98.7 |
+| transparent icon | JPEG q=85 | 10.7 | 99.7 |
+| transparent icon | WebP q=85 | 18.0 | 99.8 |
+| transparent icon | AVIF q=85 | 7.5 | 99.8 |
+| transparent icon | WebP q=auto:eco | 17.9 | 99.8 |
+| transparent icon | WebP q=auto | 17.9 | 99.8 |
+| transparent icon | WebP q=auto:best | 17.9 | 99.8 |
+
+Reproduce with:
+
+```sh
+COMPRESSION_BENCH=1 go test -run TestCompressionBenchmarkTable -v .
+```
+
+The test is skipped unless `COMPRESSION_BENCH` is set, so the normal suite stays fast. Note the Go
+`q=auto` search uses a steeper `100 - 1000×(1-SSIM)` mapping internally to spread out the narrow
+0.97–0.99 band; the table reports raw `SSIM × 100` because that mapping saturates at 0 for palette
+PNG. Sizes are deterministic for the pinned codec versions.
 
 ---
 

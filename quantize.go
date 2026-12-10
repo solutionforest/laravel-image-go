@@ -5,6 +5,7 @@ import (
 	stdimage "image"
 	"image/color"
 	"image/png"
+	"math"
 	"sort"
 )
 
@@ -49,7 +50,8 @@ func encodeIndexedPNG(img *stdimage.NRGBA, maxColors int) ([]byte, error) {
 
 	bins := buildBins(counts, sums)
 	palette := medianCut(bins, maxColors)
-	if hasTransparent(img) && !paletteHasAlphaZero(palette) {
+	transparent := hasTransparent(img)
+	if transparent && !paletteHasAlphaZero(palette) {
 		if len(palette) < 256 {
 			palette = append(palette, [4]uint8{})
 		} else {
@@ -57,7 +59,7 @@ func encodeIndexedPNG(img *stdimage.NRGBA, maxColors int) ([]byte, error) {
 		}
 	}
 	paletted := stdimage.NewPaletted(stdimage.Rect(0, 0, w, h), makePalette(palette))
-	fillIndices(paletted, img, palette)
+	fillIndices(paletted, img, palette, !transparent)
 
 	var buf bytes.Buffer
 	encoder := png.Encoder{CompressionLevel: png.BestCompression}
@@ -230,7 +232,11 @@ func paletteHasAlphaZero(palette [][4]uint8) bool {
 	return false
 }
 
-func fillIndices(dst *stdimage.Paletted, src *stdimage.NRGBA, palette [][4]uint8) {
+func fillIndices(dst *stdimage.Paletted, src *stdimage.NRGBA, palette [][4]uint8, opaque bool) {
+	if opaque {
+		fillIndicesDithered(dst, src, palette)
+		return
+	}
 	b := src.Bounds()
 	w := b.Dx()
 	cache := make(map[uint32]uint8, 1024)
@@ -255,6 +261,53 @@ func fillIndices(dst *stdimage.Paletted, src *stdimage.NRGBA, palette [][4]uint8
 				cache[key] = index
 			}
 			dst.Pix[y*dst.Stride+x] = index
+		}
+	}
+}
+
+// fillIndicesDithered maps an opaque image to the palette with Floyd–Steinberg error diffusion,
+// mirroring the Rust quantizer. Dithering breaks up the banding that a nearest-colour mapping
+// leaves in smooth gradients. Transparent images keep the exact transparent-palette mapping above
+// so alpha is never diffused.
+func fillIndicesDithered(dst *stdimage.Paletted, src *stdimage.NRGBA, palette [][4]uint8) {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	cache := make(map[uint32]uint8, 1024)
+	current := make([][3]float64, w+2)
+	next := make([][3]float64, w+2)
+	for y := range h {
+		for x := range w {
+			p := src.NRGBAAt(b.Min.X+x, b.Min.Y+y)
+			rgb := [3]uint8{p.R, p.G, p.B}
+			target := [4]uint8{0, 0, 0, 255}
+			for channel := range 3 {
+				value := float64(rgb[channel]) + current[x+1][channel]
+				if value < 0 {
+					value = 0
+				} else if value > 255 {
+					value = 255
+				}
+				target[channel] = uint8(math.Round(value))
+			}
+			key := uint32(target[0]>>2)<<18 | uint32(target[1]>>2)<<12 | uint32(target[2]>>2)<<6 | 0x3f
+			index, ok := cache[key]
+			if !ok {
+				index = nearestIndex(palette, target)
+				cache[key] = index
+			}
+			dst.Pix[y*dst.Stride+x] = index
+			chosen := palette[index]
+			for channel := range 3 {
+				delta := float64(target[channel]) - float64(chosen[channel])
+				current[x+2][channel] += delta * (7.0 / 16.0)
+				next[x][channel] += delta * (3.0 / 16.0)
+				next[x+1][channel] += delta * (5.0 / 16.0)
+				next[x+2][channel] += delta * (1.0 / 16.0)
+			}
+		}
+		current, next = next, current
+		for i := range next {
+			next[i] = [3]float64{}
 		}
 	}
 }
