@@ -27,6 +27,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **Expiring links, named URL presets & `srcset`** — optional signed `exp=<unix>` expiry, `p=<name>` presets from `IMAGE_PRESETS`, an `IMAGE_PRESETS_ONLY` lockdown mode, and width/DPR `srcset` helpers.
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, `singleflight` deduplication, `GOMAXPROCS` concurrency limiting, and `image:clear`.
 - **Pluggable image drivers** — the default `pure` driver is zero-CGO; the built-in, opt-in **libvips driver** (`-tags vips`, `IMAGE_DRIVER=vips`) cuts a cold 6 MP → 400×400 JPEG request from **73 ms to 25 ms**; or plug in your own `image.Driver`.
+- **TinyPNG & Cloudflare Images parity** — perceptual `q=auto*`, MIT palette-quantized PNG (roughly half the bytes on colourful UI/icon PNGs, transparency preserved), `pos=smart` saliency cropping, `trim`, opt-in `Cache-Tag`/`Surrogate-Key` purge headers, and a ThumbHash LQIP helper.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-rust`](https://github.com/solutionforest/laravel-image-rust), so Go and Rust services behind the same CDN generate and verify identical signed URLs.
 
 ---
@@ -198,8 +199,9 @@ flowchart LR
 | `w`, `h` | positive integer | Target CSS pixels (multiplied by `dpr`) |
 | `dpr` | `1..4` | Device pixel ratio (default `1`, omitted) |
 | `fit` | `scale-down`, `scale`, `cover`, `contain`, `resize` | Resize strategy (default `scale-down`) |
-| `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, or `fx,fy` (`0.00..1.00`) | Focal anchor for `cover` / `contain` |
+| `pos` | `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `smart`, or `fx,fy` (`0.00..1.00`) | Focal anchor for `cover` / `contain`. `smart` picks a content-aware saliency point (edge-energy + centre bias) |
 | `crop` | `w,h,x,y` | Explicit pre-resize pixel crop |
+| `trim` | `true` or `1..100` | Auto-trim a solid/transparent border before resize; the number is the per-channel tolerance |
 | `bg` | `dominant`, `transparent`, or hex (`ffffff`, `ff000080`) | Background fill for `contain` and `rot` |
 | `rot` | `-359..359` | Clockwise rotation in degrees |
 | `flip` | `h`, `v`, `hv` | Horizontal, vertical, or both |
@@ -212,7 +214,7 @@ flowchart LR
 | `pixelate` | `1..100` | Mosaic block size |
 | `filter` | comma-separated: `grayscale`, `sepia`, `invert`, `warm`, `cool`, `vivid`, `vintage`, `noir` | Named filter presets applied in order |
 | `fm` | `auto`, `jpg`, `png`, `webp`, `avif`, `gif`, `bmp` | `auto` negotiates AVIF -> WebP -> fallback + `Vary: Accept` |
-| `q` | `1..100` | Lossy output quality |
+| `q` | `1..100` or `auto`, `auto:eco`, `auto:best` | Fixed lossy quality, or perceptual auto-quality (in-tree SSIM proxy targeting ≥ 80 / 70 / 88) via a bounded encode search |
 | `icc` | `strip`, `keep` | Drop or keep the source ICC colour profile (default: keep; EXIF/GPS is always stripped). With `fm=auto` a non-sRGB profile falls back to WebP so the profile survives AVIF's encoder limitation |
 | `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
@@ -248,6 +250,30 @@ go run . image:clear                   # Clear entire cache directory
 go run . image:clear photos/hero.jpg   # Clear derivatives for a specific image or folder
 ```
 
+### Compression & Delivery Parity (`q=auto*`, PNG, `pos=smart`, `trim`, CDN tags, ThumbHash)
+
+```go
+// Perceptual auto-quality: smallest quality meeting the tier's perceptual target.
+t := image.NewTransform().Width(800).Fit(image.FitCover).AutoQuality(image.AutoQualityEco)
+
+// Smart attention crop and auto-trim run before the resize/cover step.
+smart := image.NewTransform().Width(400).Height(400).Fit(image.FitCover).Position(image.Smart)
+trimmed := image.NewTransform().Width(300).Trim(25)
+
+// Lossy PNG (q < 100) is palette-quantized with per-entry alpha and best-compression DEFLATE;
+// q=100 stays 32-bit lossless (and keeps ICC).
+thumb, _ := img.Encode(image.PNG, 80)
+
+// ThumbHash LQIP: ~25 bytes, Base64, and a ready-to-use blurred data URI.
+hash := img.ThumbHash()
+placeholder, _ := img.ThumbHashDataURI()
+```
+
+Set `IMAGE_CACHE_TAGS=true` to add `Cache-Tag: img,img:<sha256-prefix>` and the equivalent
+`Surrogate-Key` on both `200` and `304`, so a CDN can purge every variant of one source image in a
+single API call. (The Go auto-quality search uses an in-tree SSIM proxy rather than Rust's
+SSIMULACRA2; the signed URL contract is still byte-identical across both languages.)
+
 ---
 
 ## Configuration
@@ -274,6 +300,7 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 | `IMAGE_STRIP_ICC` | `false` | Strip ICC colour profiles from output by default (override per link with `icc=keep`) |
 | `IMAGE_MAX_FRAMES` | `200` | Maximum frames decoded/resized for an animated GIF; more frames (or total pixels across frames above `IMAGE_MAX_PIXELS`) return `422` |
 | `IMAGE_DRIVER` | `pure` | Codec backend: `pure` (zero-CGO, default) or `vips` (requires a build with `-tags vips` and libvips ≥ 8.15) |
+| `IMAGE_CACHE_TAGS` | `false` | Emit deterministic `Cache-Tag` and `Surrogate-Key` headers (`img,img:<sha256-prefix-of-path>`) on `200`/`304` for one-call CDN purges |
 
 ### Metadata & animation limitations
 
