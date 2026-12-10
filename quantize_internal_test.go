@@ -41,6 +41,48 @@ func uiIcon() *stdimage.NRGBA {
 	return img
 }
 
+// opaqueGradient builds a 256x32 fully opaque horizontal black-to-white gradient.
+func opaqueGradient() *stdimage.NRGBA {
+	const width, height = 256, 32
+	img := stdimage.NewNRGBA(stdimage.Rect(0, 0, width, height))
+	for y := range height {
+		for x := range width {
+			v := uint8(x)
+			img.SetNRGBA(x, y, color.NRGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	return img
+}
+
+// TestOpaquePNGDithersToAvoidBanding checks that an opaque palette PNG uses error diffusion: with
+// only two palette entries, a nearest-colour map would step between them once, while dithering
+// alternates across the gradient.
+func TestOpaquePNGDithersToAvoidBanding(t *testing.T) {
+	img := opaqueGradient()
+	data, err := encodeIndexedPNG(img, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paletted, ok := decoded.(*stdimage.Paletted)
+	if !ok {
+		t.Fatalf("expected an indexed (paletted) PNG, got %T", decoded)
+	}
+	transitions := 0
+	y := 16
+	for x := 1; x < 256; x++ {
+		if paletted.ColorIndexAt(x, y) != paletted.ColorIndexAt(x-1, y) {
+			transitions++
+		}
+	}
+	if transitions < 10 {
+		t.Fatalf("dithered gradient has only %d palette transitions on a row; expected alternation", transitions)
+	}
+}
+
 func TestQuantizedPNGHalvesUIIconAndKeepsTransparency(t *testing.T) {
 	img := FromNRGBA(uiIcon(), PNG)
 	lossless, err := img.Encode(PNG, 100)

@@ -398,6 +398,97 @@ func (VipsDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byt
 	}
 }
 
+// SmartCrop picks a width x height window with libvips' attention strategy (pos=smart). It
+// returns done=false when libvips cannot run so the caller falls back to the in-tree focal point.
+func (VipsDriver) SmartCrop(img *stdimage.NRGBA, width, height int) (*stdimage.NRGBA, bool) {
+	if err := initVips(); err != nil || width < 1 || height < 1 {
+		return nil, false
+	}
+	source, err := nrgbaToVips(img)
+	if err != nil {
+		return nil, false
+	}
+	defer source.Close()
+	if source.Width() < width || source.Height() < height {
+		return nil, false
+	}
+	err = source.Smartcrop(width, height, nil)
+	if err != nil {
+		return nil, false
+	}
+	cropped, err := vipsImageToNRGBA(source)
+	if err != nil {
+		return nil, false
+	}
+	return cropped, true
+}
+
+// TrimBorder trims a uniform border with libvips find_trim (trim=...). It returns done=false when
+// libvips cannot run or the box is degenerate so the caller falls back to the in-tree scanner.
+func (VipsDriver) TrimBorder(img *stdimage.NRGBA, tolerance int) (*stdimage.NRGBA, bool) {
+	err := initVips()
+	if err != nil {
+		return nil, false
+	}
+	source, err := nrgbaToVips(img)
+	if err != nil {
+		return nil, false
+	}
+	defer source.Close()
+	b := img.Bounds()
+	// libvips' default find_trim background is white; use the top-left pixel like the pure
+	// scanner so any uniform border colour is trimmed.
+	reference := img.NRGBAAt(b.Min.X, b.Min.Y)
+	options := vips.DefaultFindTrimOptions()
+	options.Threshold = float64(trimThreshold(tolerance))
+	options.Background = []float64{float64(reference.R), float64(reference.G), float64(reference.B), float64(reference.A)}
+	left, top, width, height, err := source.FindTrim(options)
+	if err != nil || width <= 0 || height <= 0 {
+		return nil, false
+	}
+	// A single-pixel box means libvips saw the whole image as background; keep the source so a
+	// fully uniform image (for example a 1x1 transparent icon) never collapses to nothing.
+	if width <= 1 && height <= 1 {
+		return nil, false
+	}
+	// Only skip the crop when libvips found nothing to trim on either axis; a border on one axis
+	// only (for example letterbox bars) must still be removed.
+	if width >= b.Dx() && height >= b.Dy() {
+		return img, true
+	}
+	if left < 0 || top < 0 || left+width > b.Dx() || top+height > b.Dy() {
+		return nil, false
+	}
+	return cropNRGBA(img, width, height, left, top), true
+}
+
+// nrgbaToVips copies an NRGBA buffer into a libvips image with an sRGB interpretation so the
+// attention crop and trim background detection use the same colour model as the source.
+func nrgbaToVips(img *stdimage.NRGBA) (*vips.Image, error) {
+	b := img.Bounds()
+	width, height := b.Dx(), b.Dy()
+	pixels := img.Pix
+	stride := img.Stride
+	if stride != width*4 || len(pixels) < width*height*4 {
+		compact := make([]byte, width*height*4)
+		for y := range height {
+			copy(compact[y*width*4:(y+1)*width*4], pixels[y*stride:y*stride+width*4])
+		}
+		pixels = compact
+	}
+	source, err := vips.NewImageFromMemory(pixels, width, height, 4)
+	if err != nil {
+		return nil, err
+	}
+	srgb, err := source.Copy(&vips.CopyOptions{Interpretation: vips.InterpretationSrgb})
+	if err != nil {
+		source.Close()
+		return nil, err
+	}
+	source.Close()
+	return srgb, nil
+}
+
 // vipsHardeningState reports the libvips operation-cache budget (sum of the entry, memory and file
 // limits; 0 means disabled) and the worker concurrency, for tests.
 func vipsHardeningState() (cacheBudget, concurrency int) {

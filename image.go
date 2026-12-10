@@ -489,6 +489,14 @@ func (img *Image) CoverAt(width, height int, pos Position) *Image {
 	}
 	fx, fy := pos.Ratios()
 	if pos.name == "smart" {
+		// Drivers with a native smart-crop (libvips attention) use it; otherwise fall back to the
+		// shared in-tree saliency focal point.
+		if cropper, ok := img.driver.(SmartCropper); ok {
+			if cropped, done := cropper.SmartCrop(resized, dstW, dstH); done {
+				img.nrgba = cropped
+				return img
+			}
+		}
 		fx, fy = smartFocal(resized)
 	}
 	x := clampInt(int(math.Round(float64(scaledW-dstW)*fx)), 0, scaledW-dstW)
@@ -546,6 +554,14 @@ func (img *Image) Crop(width, height, x, y int) *Image {
 func (img *Image) Trim(tolerance int) *Image {
 	if img.err != nil {
 		return img
+	}
+	// Drivers with a native trim (libvips find_trim) handle it themselves; the pure driver keeps
+	// the shared in-tree edge scanner.
+	if trimmer, ok := img.driver.(BorderTrimmer); ok {
+		if trimmed, done := trimmer.TrimBorder(img.nrgba, tolerance); done {
+			img.nrgba = trimmed
+			return img
+		}
 	}
 	img.nrgba = trimNRGBA(img.nrgba, tolerance)
 	return img
