@@ -746,6 +746,25 @@ func TestShrinkOnLoadDoesNotBleedTransparentColour(t *testing.T) {
 	}
 }
 
+func TestAutoWidthQueryAndResolution(t *testing.T) {
+	t.Parallel()
+	tr := image.NewTransform().AutoWidth()
+	if got := tr.Query(); got != "w=auto" {
+		t.Fatalf("Query() = %q, want w=auto", got)
+	}
+	parsed, _, err := image.ParseTransform("w=auto")
+	if err != nil {
+		t.Fatalf("ParseTransform: %v", err)
+	}
+	if !parsed.IsAutoWidth() || parsed.Query() != "w=auto" {
+		t.Fatalf("parsed auto width = %v, query %q", parsed.IsAutoWidth(), parsed.Query())
+	}
+	resolved := parsed.WithResolvedWidth(640)
+	if resolved.IsAutoWidth() || resolved.Query() != "w=640" {
+		t.Fatalf("resolved = auto %v, query %q", resolved.IsAutoWidth(), resolved.Query())
+	}
+}
+
 func TestBorderRadiusPadAndOverlayQueryContract(t *testing.T) {
 	t.Parallel()
 	tr := image.NewTransform().Width(10).Border(2, image.RGB(255, 0, 0)).Radius(3).Pad(1, 2, 3, 4).Overlay("logo.png", 50, image.TopLeft, 4, 5)

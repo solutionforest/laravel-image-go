@@ -52,6 +52,7 @@ func ParseFit(s string) (Fit, error) {
 // shared byte-for-byte with solutionforest/laravel-image-rust.
 type Transform struct {
 	width            int
+	autoWidth        bool
 	height           int
 	dpr              uint8
 	fit              Fit
@@ -220,6 +221,23 @@ func NewTransform() Transform {
 // Width sets the target width in CSS pixels (w).
 func (t Transform) Width(w int) Transform {
 	t.width = max(0, w)
+	return t
+}
+
+// AutoWidth enables responsive width selection from client hints (w=auto).
+func (t Transform) AutoWidth() Transform {
+	t.autoWidth = true
+	t.width = 0
+	return t
+}
+
+// IsAutoWidth reports whether w=auto was requested.
+func (t Transform) IsAutoWidth() bool { return t.autoWidth }
+
+// WithResolvedWidth returns a copy with auto width resolved to a concrete pixel width.
+func (t Transform) WithResolvedWidth(width int) Transform {
+	t.autoWidth = false
+	t.width = max(0, width)
 	return t
 }
 
@@ -483,7 +501,7 @@ func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 // IsIdentity reports whether the transform requests no pixel work and no re-encode, so an
 // animated source can be served verbatim.
 func (t Transform) IsIdentity() bool {
-	return t.width == 0 && t.height == 0 && t.dpr <= 1 &&
+	return t.width == 0 && !t.autoWidth && t.height == 0 && t.dpr <= 1 &&
 		(t.fit == "" || t.fit == FitScaleDown) && t.position.IsCenter() &&
 		t.crop == nil && t.trimTolerance == 0 && t.background == nil && t.rotate == 0 && t.flip == "" &&
 		t.sharpen == 0 && t.contrast == 0 && t.brightness == 0 &&
@@ -521,7 +539,9 @@ func (t Transform) queryWith(includeExp bool) string {
 		b.WriteString(v)
 	}
 
-	if t.width > 0 {
+	if t.autoWidth {
+		push("w", "auto")
+	} else if t.width > 0 {
 		push("w", strconv.Itoa(t.width))
 	}
 	if t.height > 0 {
@@ -767,11 +787,17 @@ func parsePresetDefinition(query string) (map[string]string, error) {
 func applyParam(t *Transform, key, val string) error {
 	switch key {
 	case "w":
+		if strings.EqualFold(strings.TrimSpace(val), "auto") {
+			t.autoWidth = true
+			t.width = 0
+			break
+		}
 		v, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || v <= 0 {
-			return newInvalidParamError("w must be a positive integer")
+			return newInvalidParamError("w must be a positive integer or auto")
 		}
 		t.width = v
+		t.autoWidth = false
 	case "h":
 		v, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || v <= 0 {
