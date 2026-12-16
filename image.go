@@ -37,8 +37,8 @@ const (
 // Position specifies an anchor or normalized focal point for Cover, Contain, and Place.
 type Position struct {
 	name   string
-	focalX int // 0..100
-	focalY int // 0..100
+	focalX int16 // 0..100
+	focalY int16 // 0..100
 	custom bool
 }
 
@@ -70,7 +70,7 @@ var (
 func Focal(x, y float64) Position {
 	fx := clampInt(int(math.Round(x*100.0)), 0, 100)
 	fy := clampInt(int(math.Round(y*100.0)), 0, 100)
-	return Position{focalX: fx, focalY: fy, custom: true}
+	return Position{focalX: int16(fx), focalY: int16(fy), custom: true}
 }
 
 // Ratios returns normalized (fx, fy) in 0.0..1.0.
@@ -625,6 +625,77 @@ func (img *Image) Flip(dir Flip) *Image {
 	default:
 		return img
 	}
+}
+
+// Pad expands the canvas around the image with a solid color fill (pad/border).
+func (img *Image) Pad(top, right, bottom, left int, c Color) *Image {
+	if img.err != nil || img.nrgba == nil {
+		return img
+	}
+	if top < 0 || right < 0 || bottom < 0 || left < 0 {
+		return img
+	}
+	if top == 0 && right == 0 && bottom == 0 && left == 0 {
+		return img
+	}
+	w, h := img.Width(), img.Height()
+	newW, newH := left+w+right, top+h+bottom
+	canvas := stdimage.NewNRGBA(stdimage.Rect(0, 0, newW, newH))
+	fillNRGBA(canvas, c)
+	for y := range h {
+		srcOff := y * img.nrgba.Stride
+		dstOff := (y+top)*canvas.Stride + left*4
+		copy(canvas.Pix[dstOff:dstOff+w*4], img.nrgba.Pix[srcOff:srcOff+w*4])
+	}
+	img.nrgba = canvas
+	return img
+}
+
+// RoundCorners rounds the output corners to radius pixels with an antialiased alpha mask.
+func (img *Image) RoundCorners(radius int) *Image {
+	if img.err != nil || img.nrgba == nil || radius <= 0 {
+		return img
+	}
+	w, h := img.Width(), img.Height()
+	if w < 2 || h < 2 {
+		return img
+	}
+	r := min(radius, min(w, h)/2)
+	if r <= 0 {
+		return img
+	}
+	rf := float64(r)
+	raw := img.nrgba.Pix
+	for y := range h {
+		var dy float64
+		switch {
+		case y < r:
+			dy = rf - (float64(y) + 0.5)
+		case y >= h-r:
+			dy = (float64(y) + 0.5) - float64(h-r)
+		}
+		for x := range w {
+			var dx float64
+			switch {
+			case x < r:
+				dx = rf - (float64(x) + 0.5)
+			case x >= w-r:
+				dx = (float64(x) + 0.5) - float64(w-r)
+			}
+			if dx <= 0 || dy <= 0 {
+				continue
+			}
+			dist := math.Hypot(dx, dy)
+			off := y*img.nrgba.Stride + x*4
+			if dist >= rf+0.5 {
+				raw[off+3] = 0
+			} else if dist > rf-0.5 {
+				coverage := math.Max(0, math.Min(1, rf-dist+0.5))
+				raw[off+3] = uint8(math.Round(float64(raw[off+3]) * coverage))
+			}
+		}
+	}
+	return img
 }
 
 // Sharpen sharpens the image (0..100).

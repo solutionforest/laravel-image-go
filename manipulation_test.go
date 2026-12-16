@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	stdimage "image"
+	"image/color"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -742,5 +743,40 @@ func TestShrinkOnLoadDoesNotBleedTransparentColour(t *testing.T) {
 	}
 	if c.A < 126 || c.A > 129 {
 		t.Fatalf("alpha = %d, want ~128", c.A)
+	}
+}
+
+func TestBorderRadiusPadAndOverlayQueryContract(t *testing.T) {
+	t.Parallel()
+	tr := image.NewTransform().Width(10).Border(2, image.RGB(255, 0, 0)).Radius(3).Pad(1, 2, 3, 4).Overlay("logo.png", 50, image.TopLeft, 4, 5)
+	want := "w=10&border=2,ff0000&radius=3&pad=1,2,3,4&overlay=logo.png,50,top-left,4,5"
+	if got := tr.Query(); got != want {
+		t.Fatalf("Query() = %q, want %q", got, want)
+	}
+	parsed, _, err := image.ParseTransform(want)
+	if err != nil {
+		t.Fatalf("ParseTransform: %v", err)
+	}
+	if got := parsed.Query(); got != want {
+		t.Fatalf("parsed Query() = %q, want %q", got, want)
+	}
+
+	padded := image.NewCanvasWithColor(4, 4, image.RGB(10, 20, 30)).Pad(1, 2, 3, 4, image.White)
+	w, h := padded.Dimensions()
+	if w != 10 || h != 8 {
+		t.Fatalf("padded dimensions = %dx%d, want 10x8", w, h)
+	}
+	if c := padded.NRGBA().NRGBAAt(0, 0); c != (color.NRGBA{R: 255, G: 255, B: 255, A: 255}) {
+		t.Fatalf("corner = %v, want white", c)
+	}
+	if c := padded.NRGBA().NRGBAAt(4, 1); c != (color.NRGBA{R: 10, G: 20, B: 30, A: 255}) {
+		t.Fatalf("inner pixel = %v, want source color", c)
+	}
+	rounded := image.NewCanvasWithColor(10, 10, image.White).RoundCorners(3)
+	if a := rounded.NRGBA().NRGBAAt(0, 0).A; a != 0 {
+		t.Fatalf("rounded corner alpha = %d, want 0", a)
+	}
+	if a := rounded.NRGBA().NRGBAAt(5, 5).A; a != 255 {
+		t.Fatalf("center alpha = %d, want 255", a)
 	}
 }
