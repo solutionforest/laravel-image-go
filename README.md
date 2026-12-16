@@ -52,7 +52,7 @@ Neither official `go.laravel.com` (v0.4) nor `laravel-rust` (v0.4) ships a first
 
 | `laravel-image-go` | `go.laravel.com` | Go |
 | --- | --- | --- |
-| `main` (next release) | 0.4 | 1.27.5+ |
+| `v0.3.0` | 0.4 | 1.27.5+ |
 | `v0.2.0` | 0.3 | 1.27.5+ |
 | `v0.1.0` | 0.2 | 1.27.4+ |
 
