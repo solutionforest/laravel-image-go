@@ -81,6 +81,12 @@ type SmartCropper interface {
 	SmartCrop(img *stdimage.NRGBA, width, height int) (*stdimage.NRGBA, bool)
 }
 
+// FaceDetector is an optional Driver capability for face-aware focal points (pos=face). It
+// returns normalized (fx, fy) coordinates and ok=false to fall back to the shared heuristic.
+type FaceDetector interface {
+	FaceFocal(img *stdimage.NRGBA) (fx, fy float64, ok bool)
+}
+
 // BorderTrimmer is an optional Driver capability for auto-trim (trim=...). A backend such as
 // libvips can use its own trim; it returns done=false to fall back to the in-tree edge scanner.
 // tolerance is the URL tolerance (1..100). A fully uniform image must be returned unchanged.

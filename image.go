@@ -64,6 +64,8 @@ var (
 	BottomRight = Position{name: "bottom-right", focalX: 100, focalY: 100}
 	// Smart selects a content-aware saliency focal point at crop time (pos=smart).
 	Smart = Position{name: "smart"}
+	// Face selects a face-aware focal point at crop time (pos=face).
+	Face = Position{name: "face", focalX: 50, focalY: 50}
 )
 
 // Focal creates a focal position from normalized coordinates in 0.0..1.0.
@@ -75,7 +77,7 @@ func Focal(x, y float64) Position {
 
 // Ratios returns normalized (fx, fy) in 0.0..1.0.
 func (p Position) Ratios() (fx, fy float64) {
-	if p.name == "smart" {
+	if p.name == "smart" || p.name == "face" {
 		return 0.5, 0.5
 	}
 	if !p.custom && p.name == "" {
@@ -124,6 +126,8 @@ func ParsePosition(s string) (Position, error) {
 		return BottomRight, nil
 	case "smart":
 		return Smart, nil
+	case "face":
+		return Face, nil
 	}
 	xs, ys, ok := strings.Cut(trimmed, ",")
 	if !ok {
@@ -488,7 +492,8 @@ func (img *Image) CoverAt(width, height int, pos Position) *Image {
 		resized = resizeNRGBA(img.nrgba, scaledW, scaledH)
 	}
 	fx, fy := pos.Ratios()
-	if pos.name == "smart" {
+	switch pos.name {
+	case "smart":
 		// Drivers with a native smart-crop (libvips attention) use it; otherwise fall back to the
 		// shared in-tree saliency focal point.
 		if cropper, ok := img.driver.(SmartCropper); ok {
@@ -498,6 +503,20 @@ func (img *Image) CoverAt(width, height int, pos Position) *Image {
 			}
 		}
 		fx, fy = smartFocal(resized)
+	case "face":
+		if detector, ok := img.driver.(FaceDetector); ok {
+			if faceX, faceY, found := detector.FaceFocal(resized); found {
+				fx, fy = faceX, faceY
+			} else if faceX, faceY, found := faceFocal(resized); found {
+				fx, fy = faceX, faceY
+			} else {
+				fx, fy = smartFocal(resized)
+			}
+		} else if faceX, faceY, found := faceFocal(resized); found {
+			fx, fy = faceX, faceY
+		} else {
+			fx, fy = smartFocal(resized)
+		}
 	}
 	x := clampInt(int(math.Round(float64(scaledW-dstW)*fx)), 0, scaledW-dstW)
 	y := clampInt(int(math.Round(float64(scaledH-dstH)*fy)), 0, scaledH-dstH)
@@ -1460,6 +1479,39 @@ func trimNRGBA(src *stdimage.NRGBA, tolerance int) *stdimage.NRGBA {
 }
 
 // smartFocal estimates a saliency focal point from edge energy with a mild centre bias.
+func faceFocal(img *stdimage.NRGBA) (fx, fy float64, ok bool) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w < 3 || h < 3 {
+		return 0, 0, false
+	}
+	gw, gh := min(w, 48), min(h, 48)
+	total := float64(gw * gh)
+	var sumX, sumY, count float64
+	for gy := range gh {
+		sy := min(gy*h/gh, h-1)
+		for gx := range gw {
+			sx := min(gx*w/gw, w-1)
+			p := img.NRGBAAt(sx, sy)
+			if p.A < 128 || p.R <= 60 {
+				continue
+			}
+			rf, gf, bf := float64(p.R), float64(p.G), float64(p.B)
+			cb := 128 - 0.168736*rf - 0.331264*gf + 0.5*bf
+			cr := 128 + 0.5*rf - 0.418688*gf - 0.081312*bf
+			if cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173 {
+				sumX += (float64(gx) + 0.5) / float64(gw)
+				sumY += (float64(gy) + 0.5) / float64(gh)
+				count++
+			}
+		}
+	}
+	if count == 0 || count/total < 0.005 {
+		return 0, 0, false
+	}
+	return math.Max(0, math.Min(1, sumX/count)), math.Max(0, math.Min(1, sumY/count)), true
+}
+
 func smartFocal(img *stdimage.NRGBA) (fx, fy float64) {
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	if w < 3 || h < 3 {

@@ -189,7 +189,7 @@ func parseOverlay(value string) (overlaySpec, error) {
 		if err != nil {
 			return overlaySpec{}, err
 		}
-		if pos.custom || pos.name == "smart" {
+		if pos.custom || pos.name == "smart" || pos.name == "face" {
 			return overlaySpec{}, newInvalidParamError("overlay anchor must be center/top/bottom/left/right or a corner")
 		}
 		o.pos = pos
