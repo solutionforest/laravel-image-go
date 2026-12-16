@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +75,9 @@ type Config struct {
 	// CacheTags emits deterministic CDN purge headers Cache-Tag and Surrogate-Key
 	// (IMAGE_CACHE_TAGS, default false).
 	CacheTags bool
+	// AutoWidths lists the responsive width breakpoints used by w=auto
+	// (IMAGE_AUTO_WIDTHS, comma separated; default 320,640,960,1280).
+	AutoWidths []int
 }
 
 // DefaultConfig returns safe production defaults.
@@ -121,6 +125,11 @@ func (c Config) Validate() error {
 	}
 	if c.MaxFrames <= 0 {
 		return errors.New("image: IMAGE_MAX_FRAMES must be greater than 0")
+	}
+	for _, width := range c.AutoWidths {
+		if width <= 0 || width > c.MaxDimension {
+			return errors.New("image: IMAGE_AUTO_WIDTHS values must be between 1 and IMAGE_MAX_DIMENSION")
+		}
 	}
 	return nil
 }
@@ -196,6 +205,19 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 	cfg.StripICC = env.Bool("IMAGE_STRIP_ICC", cfg.StripICC)
 	cfg.MaxFrames = env.Int("IMAGE_MAX_FRAMES", cfg.MaxFrames)
 	cfg.CacheTags = env.Bool("IMAGE_CACHE_TAGS", cfg.CacheTags)
+	if rawWidths := strings.TrimSpace(env.String("IMAGE_AUTO_WIDTHS", "")); rawWidths != "" {
+		for part := range strings.SplitSeq(rawWidths, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			width, parseErr := strconv.Atoi(part)
+			if parseErr != nil {
+				return errors.New("image: IMAGE_AUTO_WIDTHS values must be positive integers")
+			}
+			cfg.AutoWidths = append(cfg.AutoWidths, width)
+		}
+	}
 
 	// Driver selection (IMAGE_DRIVER, default "pure"). The vips driver is only compiled in
 	// behind the `vips` build tag; selecting it without it fails here at boot instead of
@@ -448,6 +470,11 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if valErr := transform.Validate(m.cfg); valErr != nil {
 		return web.Fail(valErr)
 	}
+	autoWidthRequested := transform.IsAutoWidth()
+	if autoWidthRequested {
+		transform = transform.WithResolvedWidth(resolveAutoWidth(r, m.cfg))
+	}
+	varyHints := autoWidthRequested
 
 	maxAge := m.cfg.MaxAge
 	if exp, ok := transform.Expiry(); ok {
@@ -534,10 +561,10 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	}
 	etag := `W/"` + served.hash + `"`
 	if ifNoneMatchHit(r.Header.Get("If-None-Match"), etag) {
-		return m.notModifiedResponse(etag, varyAccept, maxAge, cacheTags)
+		return m.notModifiedResponse(etag, varyAccept, varyHints, maxAge, cacheTags)
 	}
 	if data, ok := cachedDerivative(r, mem, cacheDisk, derivativeFile(cacheRoot, sourcePath, served)); ok {
-		return m.buildResponse(data, served.format, etag, varyAccept, maxAge, cacheTags)
+		return m.buildResponse(data, served.format, etag, varyAccept, varyHints, maxAge, cacheTags)
 	}
 
 	// Singleflight deduplication per negotiated key. The shared work must not inherit the
@@ -759,7 +786,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if !ok {
 		return web.Fail(ErrEncode)
 	}
-	return m.buildResponse(result.data, result.format, `W/"`+result.hash+`"`, varyAccept, maxAge, cacheTags)
+	return m.buildResponse(result.data, result.format, `W/"`+result.hash+`"`, varyAccept, varyHints, maxAge, cacheTags)
 }
 
 // derivativeResult is the encoded derivative plus the effective format and cache key it was
@@ -851,13 +878,13 @@ func cachedDerivative(ctx context.Context, mem *lruCache, cacheDisk *storage.Dis
 	return nil, false
 }
 
-func (m *Manager) notModifiedResponse(etag string, varyAccept bool, maxAge int, cacheTags string) *web.Response {
+func (m *Manager) notModifiedResponse(etag string, varyAccept, varyHints bool, maxAge int, cacheTags string) *web.Response {
 	resp := web.NoContent().
 		WithStatus(http.StatusNotModified).
 		WithHeader("ETag", etag).
 		WithHeader("Cache-Control", cacheControlHeader(maxAge, m.cfg.Private))
-	if varyAccept {
-		resp = resp.WithHeader("Vary", "Accept")
+	if vary := varyHeader(varyAccept, varyHints); vary != "" {
+		resp = resp.WithHeader("Vary", vary)
 	}
 	if cacheTags != "" {
 		resp = resp.WithHeader("Cache-Tag", cacheTags).WithHeader("Surrogate-Key", cacheTags)
@@ -865,14 +892,14 @@ func (m *Manager) notModifiedResponse(etag string, varyAccept bool, maxAge int, 
 	return resp
 }
 
-func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept bool, maxAge int, cacheTags string) *web.Response {
+func (m *Manager) buildResponse(data []byte, format Format, etag string, varyAccept, varyHints bool, maxAge int, cacheTags string) *web.Response {
 	h := make(http.Header)
 	h.Set("Content-Type", format.MimeType())
 	h.Set("ETag", etag)
 	h.Set("Cache-Control", cacheControlHeader(maxAge, m.cfg.Private))
 	h.Set("X-Content-Type-Options", "nosniff")
-	if varyAccept {
-		h.Set("Vary", "Accept")
+	if vary := varyHeader(varyAccept, varyHints); vary != "" {
+		h.Set("Vary", vary)
 	}
 	if cacheTags != "" {
 		h.Set("Cache-Tag", cacheTags)
@@ -937,6 +964,58 @@ func cacheHash(sourcePath string, size, modUnix int64, overlayVersion uint64, t 
 		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+const autoWidthVaryHeaders = "Sec-CH-Width, Width, Sec-CH-Viewport-Width, Viewport-Width"
+
+func varyHeader(varyAccept, varyHints bool) string {
+	switch {
+	case varyAccept && varyHints:
+		return "Accept, " + autoWidthVaryHeaders
+	case varyAccept:
+		return "Accept"
+	case varyHints:
+		return autoWidthVaryHeaders
+	default:
+		return ""
+	}
+}
+
+func resolveAutoWidth(r *web.Request, cfg Config) int {
+	breakpoints := append([]int(nil), cfg.AutoWidths...)
+	if len(breakpoints) == 0 {
+		for _, width := range []int{320, 640, 960, 1280} {
+			if width <= cfg.MaxDimension {
+				breakpoints = append(breakpoints, width)
+			}
+		}
+	}
+	if len(breakpoints) == 0 {
+		breakpoints = []int{cfg.MaxDimension}
+	}
+	slices.Sort(breakpoints)
+	breakpoints = slices.Compact(breakpoints)
+	hint := 0
+	for _, name := range []string{"Sec-CH-Width", "Width", "Sec-CH-Viewport-Width", "Viewport-Width"} {
+		text := strings.TrimSpace(r.Header.Get(name))
+		if text == "" {
+			continue
+		}
+		if value, err := strconv.Atoi(text); err == nil && value > 0 {
+			hint = value
+			break
+		}
+	}
+	selected := breakpoints[len(breakpoints)-1]
+	if hint > 0 {
+		for _, candidate := range breakpoints {
+			if candidate >= hint {
+				selected = candidate
+				break
+			}
+		}
+	}
+	return min(selected, cfg.MaxDimension)
 }
 
 func cacheControlHeader(maxAge int, private bool) string {
