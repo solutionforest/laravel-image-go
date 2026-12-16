@@ -87,6 +87,8 @@ type transformExtras struct {
 	remote       string
 	progressive  bool
 	metadataMode string // "", "copyright", "keep"
+	addonName    string
+	addonOptions string
 }
 
 func editExtras(t *Transform) *transformExtras {
@@ -538,6 +540,22 @@ func (t Transform) MetadataMode() string {
 	return t.extras.metadataMode
 }
 
+// Addon selects a registered addon/plugin and decoded options (addon / addon_opt).
+func (t Transform) Addon(name, options string) Transform {
+	ex := editExtras(&t)
+	ex.addonName = name
+	ex.addonOptions = options
+	return t
+}
+
+// AddonSpec returns the selected addon name, options and whether an addon is set.
+func (t Transform) AddonSpec() (name, options string, ok bool) {
+	if t.extras == nil || t.extras.addonName == "" {
+		return "", "", false
+	}
+	return t.extras.addonName, t.extras.addonOptions, true
+}
+
 // EffectiveStripICC resolves the URL icc override against the configured default.
 func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 	if t.stripICCOverride != nil {
@@ -692,6 +710,12 @@ func (t Transform) queryWith(includeExp bool) string {
 		if t.extras.metadataMode != "" {
 			push("metadata", t.extras.metadataMode)
 		}
+		if t.extras.addonName != "" {
+			push("addon", t.extras.addonName)
+			if t.extras.addonOptions != "" {
+				push("addon_opt", percentEncodeQuery(t.extras.addonOptions))
+			}
+		}
 		if t.extras.remote != "" {
 			push("remote", percentEncodeQuery(t.extras.remote))
 		}
@@ -707,7 +731,7 @@ func (t Transform) queryWith(includeExp bool) string {
 var paramOrder = []string{
 	"w", "h", "dpr", "fit", "pos", "crop", "trim", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
-	"filter", "fm", "q", "icc", "anim", "progressive", "metadata", "border", "radius", "pad", "overlay", "remote", "exp",
+	"filter", "fm", "q", "icc", "anim", "progressive", "metadata", "addon", "addon_opt", "border", "radius", "pad", "overlay", "remote", "exp",
 }
 
 func knownParam(key string) bool {
@@ -1029,6 +1053,17 @@ func applyParam(t *Transform, key, val string) error {
 		default:
 			return newInvalidParamError(fmt.Sprintf("metadata must be strip, copyright, or keep, not %q", val))
 		}
+	case "addon":
+		name := strings.TrimSpace(val)
+		if !validAddonName(name) {
+			return newInvalidParamError(fmt.Sprintf("addon name %q must match [A-Za-z0-9_.-] and be at most 64 characters", name))
+		}
+		editExtras(t).addonName = name
+	case "addon_opt":
+		if t.extras == nil || t.extras.addonName == "" {
+			return newInvalidParamError("addon_opt requires an addon parameter")
+		}
+		editExtras(t).addonOptions = val
 	case "border":
 		b, err := parseBorder(val)
 		if err != nil {
