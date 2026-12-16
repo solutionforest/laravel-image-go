@@ -80,12 +80,13 @@ type Transform struct {
 }
 
 type transformExtras struct {
-	border      *borderSpec
-	radius      int
-	pad         *[4]int // top, right, bottom, left
-	overlay     *overlaySpec
-	remote      string
-	progressive bool
+	border       *borderSpec
+	radius       int
+	pad          *[4]int // top, right, bottom, left
+	overlay      *overlaySpec
+	remote       string
+	progressive  bool
+	metadataMode string // "", "copyright", "keep"
 }
 
 func editExtras(t *Transform) *transformExtras {
@@ -523,6 +524,20 @@ func (t Transform) IsProgressive() bool {
 	return t.extras != nil && t.extras.progressive
 }
 
+// Metadata sets the metadata preservation mode ("", "copyright", or "keep").
+func (t Transform) Metadata(mode string) Transform {
+	editExtras(&t).metadataMode = mode
+	return t
+}
+
+// MetadataMode returns the configured metadata preservation mode ("" means strip).
+func (t Transform) MetadataMode() string {
+	if t.extras == nil {
+		return ""
+	}
+	return t.extras.metadataMode
+}
+
 // EffectiveStripICC resolves the URL icc override against the configured default.
 func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 	if t.stripICCOverride != nil {
@@ -674,6 +689,9 @@ func (t Transform) queryWith(includeExp bool) string {
 		if t.extras.progressive {
 			push("progressive", "true")
 		}
+		if t.extras.metadataMode != "" {
+			push("metadata", t.extras.metadataMode)
+		}
 		if t.extras.remote != "" {
 			push("remote", percentEncodeQuery(t.extras.remote))
 		}
@@ -689,7 +707,7 @@ func (t Transform) queryWith(includeExp bool) string {
 var paramOrder = []string{
 	"w", "h", "dpr", "fit", "pos", "crop", "trim", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
-	"filter", "fm", "q", "icc", "anim", "progressive", "border", "radius", "pad", "overlay", "remote", "exp",
+	"filter", "fm", "q", "icc", "anim", "progressive", "metadata", "border", "radius", "pad", "overlay", "remote", "exp",
 }
 
 func knownParam(key string) bool {
@@ -999,6 +1017,17 @@ func applyParam(t *Transform, key, val string) error {
 			}
 		default:
 			return newInvalidParamError(fmt.Sprintf("progressive must be true or false, not %q", val))
+		}
+	case "metadata":
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "strip", "none":
+			editExtras(t).metadataMode = ""
+		case "copyright":
+			editExtras(t).metadataMode = "copyright"
+		case "keep":
+			editExtras(t).metadataMode = "keep"
+		default:
+			return newInvalidParamError(fmt.Sprintf("metadata must be strip, copyright, or keep, not %q", val))
 		}
 	case "border":
 		b, err := parseBorder(val)

@@ -805,6 +805,12 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		if encErr != nil {
 			return nil, encErr
 		}
+		if metaMode := transform.MetadataMode(); metaMode != "" {
+			encoded, encErr = spliceMetadata(raw, encoded, serveFormat, metaMode)
+			if encErr != nil {
+				return nil, encErr
+			}
+		}
 		if serveHash != keyHash {
 			storeAlias(workCtx, mem, cacheDisk, aliasPath, derivativeAlias{format: serveFormat, hash: serveHash})
 		}
