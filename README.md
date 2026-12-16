@@ -28,6 +28,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 - **Production guardrails built in** — constant-time HMAC-SHA256 signature verification, strict query whitelist, pre-decode pixel limits (`IMAGE_MAX_PIXELS`), disk derivative caching, weak `ETag` + `304 Not Modified`, `singleflight` deduplication, `GOMAXPROCS` concurrency limiting, and `image:clear`.
 - **Pluggable image drivers** — the default `pure` driver is zero-CGO; the built-in, opt-in **libvips driver** (`-tags vips`, `IMAGE_DRIVER=vips`) cuts a cold 6 MP → 400×400 JPEG request from **73 ms to 25 ms**; or plug in your own `image.Driver`.
 - **TinyPNG & Cloudflare Images parity** — perceptual `q=auto*`, MIT palette-quantized PNG (roughly half the bytes on colourful UI/icon PNGs, transparency preserved), `pos=smart` saliency cropping, `trim`, opt-in `Cache-Tag`/`Surrogate-Key` purge headers, and a ThumbHash LQIP helper.
+- **Addon/plugin API** — register named post-transform plugins (`addon=<name>` / `addon_opt`) for background removal sidecars, ML hooks, or brand-specific effects without changing the core.
 - **Cross-language contract** — shares `contracts/golden-vectors.json` with [`solutionforest/laravel-image-rust`](https://github.com/solutionforest/laravel-image-rust), so Go and Rust services behind the same CDN generate and verify identical signed URLs.
 
 ---
@@ -52,6 +53,7 @@ Neither official `go.laravel.com` (v0.4) nor `laravel-rust` (v0.4) ships a first
 
 | `laravel-image-go` | `go.laravel.com` | Go |
 | --- | --- | --- |
+| `v0.4.0` | 0.4 | 1.27.5+ |
 | `v0.3.0` | 0.4 | 1.27.5+ |
 | `v0.2.0` | 0.3 | 1.27.5+ |
 | `v0.1.0` | 0.2 | 1.27.4+ |
