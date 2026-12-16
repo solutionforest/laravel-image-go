@@ -936,6 +936,59 @@ func (img *Image) EncodeAuto(format Format, auto AutoQuality) ([]byte, error) {
 	})
 }
 
+// EncodeWithOptions encodes with optional progressive JPEG / interlaced PNG output.
+func (img *Image) EncodeWithOptions(format Format, quality int, progressive bool) ([]byte, error) {
+	if !progressive {
+		return img.Encode(format, quality)
+	}
+	if img.err != nil {
+		return nil, img.err
+	}
+	if format == "" {
+		format = img.format
+	}
+	if format == "" {
+		format = JPEG
+	}
+	if format != JPEG && format != PNG {
+		return nil, newUnsupportedFormatError("progressive applies to JPEG and PNG output only")
+	}
+	pe, ok := img.driver.(ProgressiveEncoder)
+	if !ok {
+		return nil, newUnsupportedFormatError("progressive output requires the libvips driver (IMAGE_DRIVER=vips)")
+	}
+	if format == PNG && quality < 100 && (img.stripICC || len(img.iccProfile) == 0) {
+		return nil, newUnsupportedFormatError("interlaced PNG requires lossless output (q=100 or no q)")
+	}
+	data, err := pe.EncodeProgressive(img.nrgba, format, quality)
+	if err != nil {
+		return nil, err
+	}
+	if !img.stripICC && len(img.iccProfile) > 0 {
+		data = embedICC(data, format, img.iccProfile)
+	}
+	return data, nil
+}
+
+// EncodeAutoWithOptions encodes at a perceptual auto-quality tier with optional progressive output.
+func (img *Image) EncodeAutoWithOptions(format Format, auto AutoQuality, progressive bool) ([]byte, error) {
+	if !progressive {
+		return img.EncodeAuto(format, auto)
+	}
+	if img.err != nil {
+		return nil, img.err
+	}
+	if format == "" {
+		format = img.format
+	}
+	if !supportsQualitySearch(format) {
+		return img.EncodeWithOptions(format, autoQualityPaletteQuality(auto), true)
+	}
+	return searchQuality(img.nrgba, auto.Target(), func(quality int) ([]byte, error) {
+		return img.EncodeWithOptions(format, quality, true)
+	})
+}
+
 // Bytes encodes using the currently configured format and quality.
 func (img *Image) Bytes() ([]byte, error) {
 	return img.Encode(img.format, img.qualityFor(img.format))

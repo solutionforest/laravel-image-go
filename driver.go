@@ -88,6 +88,13 @@ type BorderTrimmer interface {
 	TrimBorder(img *stdimage.NRGBA, tolerance int) (*stdimage.NRGBA, bool)
 }
 
+// ProgressiveEncoder is an optional Driver capability for progressive JPEG / interlaced PNG
+// output. Drivers that do not implement it report an unsupported-format error instead of silently
+// producing baseline output.
+type ProgressiveEncoder interface {
+	EncodeProgressive(img *stdimage.NRGBA, format Format, quality int) ([]byte, error)
+}
+
 // decodeWithDriver decodes through the best matching hint capability when the driver supports it
 // and a target hint is present; otherwise it falls back to the plain Decode.
 func decodeWithDriver(driver Driver, data []byte, maxPixels uint64, targetWidth, targetHeight int, cover bool) (*DecodedImage, error) {
