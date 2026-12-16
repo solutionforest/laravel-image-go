@@ -19,6 +19,7 @@ import (
 	"github.com/gen2brain/avif"
 	"github.com/gen2brain/webp"
 	"golang.org/x/image/bmp"
+	"golang.org/x/image/tiff"
 
 	// Register WebP decoder for image.Decode and image.DecodeConfig.
 	_ "golang.org/x/image/webp"
@@ -195,6 +196,10 @@ func (PureGoDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]b
 		}
 	case BMP:
 		if err := bmp.Encode(buf, img); err != nil {
+			return nil, newEncodeError(err.Error())
+		}
+	case TIFF:
+		if err := tiff.Encode(buf, img, &tiff.Options{Compression: tiff.Deflate, Predictor: true}); err != nil {
 			return nil, newEncodeError(err.Error())
 		}
 	case AVIF:
@@ -398,12 +403,12 @@ func readJPEGExifOrientation(data []byte) int {
 	return 1
 }
 
-func parseTIFFOrientation(tiff []byte) int {
-	if len(tiff) < 8 {
+func parseTIFFOrientation(data []byte) int {
+	if len(data) < 8 {
 		return 1
 	}
 	var order binary.ByteOrder
-	switch string(tiff[0:2]) {
+	switch string(data[0:2]) {
 	case "II":
 		order = binary.LittleEndian
 	case "MM":
@@ -411,22 +416,22 @@ func parseTIFFOrientation(tiff []byte) int {
 	default:
 		return 1
 	}
-	if order.Uint16(tiff[2:4]) != 42 {
+	if order.Uint16(data[2:4]) != 42 {
 		return 1
 	}
-	ifdOffset := int(order.Uint32(tiff[4:8]))
-	if ifdOffset < 8 || ifdOffset+2 > len(tiff) {
+	ifdOffset := int(order.Uint32(data[4:8]))
+	if ifdOffset < 8 || ifdOffset+2 > len(data) {
 		return 1
 	}
-	entries := int(order.Uint16(tiff[ifdOffset : ifdOffset+2]))
+	entries := int(order.Uint16(data[ifdOffset : ifdOffset+2]))
 	for i := range entries {
 		off := ifdOffset + 2 + i*12
-		if off+12 > len(tiff) {
+		if off+12 > len(data) {
 			break
 		}
-		tag := order.Uint16(tiff[off : off+2])
+		tag := order.Uint16(data[off : off+2])
 		if tag == 0x0112 {
-			return int(order.Uint16(tiff[off+8 : off+10]))
+			return int(order.Uint16(data[off+8 : off+10]))
 		}
 	}
 	return 1

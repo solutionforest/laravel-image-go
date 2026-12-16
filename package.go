@@ -731,7 +731,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 					return nil, newDecodeError("malformed GIF container; refusing to pass through unsanitised metadata")
 				}
 				data = sanitized
-			case JPEG, PNG, AVIF, BMP:
+			case JPEG, PNG, AVIF, BMP, TIFF:
 				// Static formats never reach the pass-through branch.
 			}
 			if serveHash != keyHash {
