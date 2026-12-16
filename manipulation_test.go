@@ -656,18 +656,18 @@ func TestCustomTransformationDriverAndTransformValidation(t *testing.T) {
 	if cfgErr := cfg.Validate(); cfgErr != nil {
 		t.Fatalf("DefaultConfig().Validate(): %v", cfgErr)
 	}
-	if vErr := image.NewTransform().Width(5000).Validate(cfg); !errors.Is(vErr, image.ErrInvalidParameter) {
+	if vErr := image.NewTransform().Width(5000).Validate(&cfg); !errors.Is(vErr, image.ErrInvalidParameter) {
 		t.Fatalf("expected max dimension error, got %v", vErr)
 	}
-	if vErr := image.NewTransform().Height(5000).Validate(cfg); !errors.Is(vErr, image.ErrInvalidParameter) {
+	if vErr := image.NewTransform().Height(5000).Validate(&cfg); !errors.Is(vErr, image.ErrInvalidParameter) {
 		t.Fatalf("expected max height error, got %v", vErr)
 	}
-	if vErr := image.NewTransform().Quality(101).Validate(cfg); !errors.Is(vErr, image.ErrInvalidParameter) {
+	if vErr := image.NewTransform().Quality(101).Validate(&cfg); !errors.Is(vErr, image.ErrInvalidParameter) {
 		t.Fatalf("expected quality error, got %v", vErr)
 	}
 	tight := cfg
 	tight.MaxPixels = 10_000
-	if vErr := image.NewTransform().Width(200).Height(200).Validate(tight); !errors.Is(vErr, image.ErrTooLarge) {
+	if vErr := image.NewTransform().Width(200).Height(200).Validate(&tight); !errors.Is(vErr, image.ErrTooLarge) {
 		t.Fatalf("expected ErrTooLarge, got %v", vErr)
 	}
 
@@ -762,6 +762,23 @@ func TestAutoWidthQueryAndResolution(t *testing.T) {
 	resolved := parsed.WithResolvedWidth(640)
 	if resolved.IsAutoWidth() || resolved.Query() != "w=640" {
 		t.Fatalf("resolved = auto %v, query %q", resolved.IsAutoWidth(), resolved.Query())
+	}
+}
+
+func TestRemoteSourceQueryEncodingRoundTrips(t *testing.T) {
+	t.Parallel()
+	tr := image.NewTransform().Remote("https://images.example.com/a b.jpg?x=1")
+	want := "remote=https%3A%2F%2Fimages.example.com%2Fa%20b.jpg%3Fx%3D1"
+	if got := tr.Query(); got != want {
+		t.Fatalf("Query() = %q, want %q", got, want)
+	}
+	parsed, _, err := image.ParseTransform(want)
+	if err != nil {
+		t.Fatalf("ParseTransform: %v", err)
+	}
+	gotURL, ok := parsed.RemoteURL()
+	if !ok || gotURL != "https://images.example.com/a b.jpg?x=1" || parsed.Query() != want {
+		t.Fatalf("parsed remote = %q, %v, query %q", gotURL, ok, parsed.Query())
 	}
 }
 
