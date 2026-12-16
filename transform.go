@@ -84,6 +84,7 @@ type transformExtras struct {
 	radius  int
 	pad     *[4]int // top, right, bottom, left
 	overlay *overlaySpec
+	remote  string
 }
 
 func editExtras(t *Transform) *transformExtras {
@@ -490,6 +491,20 @@ func (t Transform) OverlayPlacement() (OverlayPlacement, bool) {
 	return OverlayPlacement{Path: o.path, Opacity: o.opacity, Position: o.pos, X: o.x, Y: o.y}, true
 }
 
+// Remote sets a remote HTTPS origin URL for the signed route (remote=<url>).
+func (t Transform) Remote(rawURL string) Transform {
+	editExtras(&t).remote = rawURL
+	return t
+}
+
+// RemoteURL returns the configured remote origin URL and whether remote is set.
+func (t Transform) RemoteURL() (string, bool) {
+	if t.extras == nil || t.extras.remote == "" {
+		return "", false
+	}
+	return t.extras.remote, true
+}
+
 // EffectiveStripICC resolves the URL icc override against the configured default.
 func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 	if t.stripICCOverride != nil {
@@ -638,6 +653,9 @@ func (t Transform) queryWith(includeExp bool) string {
 		if t.extras.overlay != nil {
 			push("overlay", t.extras.overlay.String())
 		}
+		if t.extras.remote != "" {
+			push("remote", percentEncodeQuery(t.extras.remote))
+		}
 	}
 	if includeExp && t.expiresAt > 0 {
 		push("exp", strconv.FormatInt(t.expiresAt, 10))
@@ -650,7 +668,7 @@ func (t Transform) queryWith(includeExp bool) string {
 var paramOrder = []string{
 	"w", "h", "dpr", "fit", "pos", "crop", "trim", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
-	"filter", "fm", "q", "icc", "anim", "border", "radius", "pad", "overlay", "exp",
+	"filter", "fm", "q", "icc", "anim", "border", "radius", "pad", "overlay", "remote", "exp",
 }
 
 func knownParam(key string) bool {
@@ -977,6 +995,12 @@ func applyParam(t *Transform, key, val string) error {
 			return err
 		}
 		editExtras(t).overlay = &overlay
+	case "remote":
+		rawURL := strings.TrimSpace(val)
+		if rawURL == "" {
+			return newInvalidParamError("remote must be a non-empty URL")
+		}
+		editExtras(t).remote = rawURL
 	case "exp":
 		v, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
 		if err != nil || v <= 0 {
@@ -1043,7 +1067,7 @@ func ParsePresets(raw string) (Presets, error) {
 }
 
 // Validate checks dimension, DPR, quality, and pixel guardrails against cfg.
-func (t Transform) Validate(cfg Config) error {
+func (t Transform) Validate(cfg *Config) error {
 	dpr := max(1, int(t.dpr))
 	if dpr > 4 {
 		return newInvalidParamError("dpr must be between 1 and 4")
@@ -1399,4 +1423,20 @@ func formatHundredths(v int) string {
 		return fmt.Sprintf("%d.%d", v/100, (v%100)/10)
 	}
 	return fmt.Sprintf("%d.%02d", v/100, v%100)
+}
+
+func percentEncodeQuery(input string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := range len(input) {
+		c := input[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
 }

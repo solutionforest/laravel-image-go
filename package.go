@@ -78,6 +78,9 @@ type Config struct {
 	// AutoWidths lists the responsive width breakpoints used by w=auto
 	// (IMAGE_AUTO_WIDTHS, comma separated; default 320,640,960,1280).
 	AutoWidths []int
+	// RemoteHosts allowlists hosts for signed remote= source URLs
+	// (IMAGE_REMOTE_HOSTS, comma separated; empty disables remote sources).
+	RemoteHosts []string
 }
 
 // DefaultConfig returns safe production defaults.
@@ -95,7 +98,7 @@ func DefaultConfig() Config {
 }
 
 // Validate checks configuration invariants at application startup.
-func (c Config) Validate() error {
+func (c *Config) Validate() error {
 	if c.MaxPixels == 0 {
 		return errors.New("image: IMAGE_MAX_PIXELS must be greater than 0")
 	}
@@ -205,6 +208,14 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 	cfg.StripICC = env.Bool("IMAGE_STRIP_ICC", cfg.StripICC)
 	cfg.MaxFrames = env.Int("IMAGE_MAX_FRAMES", cfg.MaxFrames)
 	cfg.CacheTags = env.Bool("IMAGE_CACHE_TAGS", cfg.CacheTags)
+	if rawHosts := strings.TrimSpace(env.String("IMAGE_REMOTE_HOSTS", "")); rawHosts != "" {
+		for part := range strings.SplitSeq(rawHosts, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				cfg.RemoteHosts = append(cfg.RemoteHosts, part)
+			}
+		}
+	}
 	if rawWidths := strings.TrimSpace(env.String("IMAGE_AUTO_WIDTHS", "")); rawWidths != "" {
 		for part := range strings.SplitSeq(rawWidths, ",") {
 			part = strings.TrimSpace(part)
@@ -467,14 +478,19 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	if sig == "" || !m.verifySignature(sourcePath, transform, sig) {
 		return web.Fail(ErrInvalidSignature)
 	}
-	if valErr := transform.Validate(m.cfg); valErr != nil {
+	if valErr := transform.Validate(&m.cfg); valErr != nil {
 		return web.Fail(valErr)
 	}
 	autoWidthRequested := transform.IsAutoWidth()
 	if autoWidthRequested {
-		transform = transform.WithResolvedWidth(resolveAutoWidth(r, m.cfg))
+		transform = transform.WithResolvedWidth(resolveAutoWidth(r, &m.cfg))
 	}
 	varyHints := autoWidthRequested
+
+	remoteURL, hasRemote := transform.RemoteURL()
+	if hasRemote && len(m.cfg.RemoteHosts) == 0 {
+		return web.Fail(newInvalidParamError("remote sources are disabled; configure IMAGE_REMOTE_HOSTS"))
+	}
 
 	maxAge := m.cfg.MaxAge
 	if exp, ok := transform.Expiry(); ok {
@@ -507,27 +523,29 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	sourceDisk := m.resolveDisk(r, m.cfg.SourceDisk)
 	mem, meta := m.memCache()
 	var size, modUnix int64
-	haveMeta := false
-	if meta != nil {
-		if cachedSize, cachedMod, ok := meta.get(sourcePath); ok {
-			size, modUnix, haveMeta = cachedSize, cachedMod, true
-		}
-	}
-	if !haveMeta {
-		info, statErr := sourceDisk.Stat(r, sourcePath)
-		if statErr != nil {
-			return web.Fail(mapStorageErr(statErr))
-		}
-		size = info.Size
-		if !info.LastModified.IsZero() {
-			modUnix = info.LastModified.Unix()
-		}
+	if !hasRemote {
+		haveMeta := false
 		if meta != nil {
-			meta.put(sourcePath, size, modUnix)
+			if cachedSize, cachedMod, ok := meta.get(sourcePath); ok {
+				size, modUnix, haveMeta = cachedSize, cachedMod, true
+			}
 		}
-	}
-	if size > maxSourceBytes {
-		return web.Fail(ErrTooLarge)
+		if !haveMeta {
+			info, statErr := sourceDisk.Stat(r, sourcePath)
+			if statErr != nil {
+				return web.Fail(mapStorageErr(statErr))
+			}
+			size = info.Size
+			if !info.LastModified.IsZero() {
+				modUnix = info.LastModified.Unix()
+			}
+			if meta != nil {
+				meta.put(sourcePath, size, modUnix)
+			}
+		}
+		if size > maxSourceBytes {
+			return web.Fail(ErrTooLarge)
+		}
 	}
 
 	overlay, hasOverlay := transform.OverlayPlacement()
@@ -584,9 +602,26 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		}
 
 		// Fetch the source first: I/O should not hold a CPU slot.
-		raw, getErr := sourceDisk.GetWithLimit(workCtx, sourcePath, maxSourceBytes)
-		if getErr != nil {
-			return nil, mapStorageErr(getErr)
+		var raw []byte
+		if hasRemote {
+			remoteCfg := RemoteConfig{
+				AllowedHosts: m.cfg.RemoteHosts,
+				MaxBytes:     maxSourceBytes,
+				Timeout:      DefaultRemoteTimeout,
+				MaxRedirects: DefaultRemoteMaxRedirects,
+				MaxPixels:    m.cfg.MaxPixels,
+			}.withDefaults()
+			var remoteErr error
+			raw, remoteErr = fetchRemoteWithDeps(workCtx, remoteURL, remoteCfg, defaultRemoteDeps(remoteCfg.Timeout))
+			if remoteErr != nil {
+				return nil, remoteErr
+			}
+		} else {
+			var getErr error
+			raw, getErr = sourceDisk.GetWithLimit(workCtx, sourcePath, maxSourceBytes)
+			if getErr != nil {
+				return nil, mapStorageErr(getErr)
+			}
 		}
 
 		// Detect animation from the container header and pick the effective format/path.
@@ -981,7 +1016,7 @@ func varyHeader(varyAccept, varyHints bool) string {
 	}
 }
 
-func resolveAutoWidth(r *web.Request, cfg Config) int {
+func resolveAutoWidth(r *web.Request, cfg *Config) int {
 	breakpoints := append([]int(nil), cfg.AutoWidths...)
 	if len(breakpoints) == 0 {
 		for _, width := range []int{320, 640, 960, 1280} {
