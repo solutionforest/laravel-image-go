@@ -503,8 +503,25 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		return web.Fail(ErrTooLarge)
 	}
 
+	overlay, hasOverlay := transform.OverlayPlacement()
+	var overlayVersion uint64
+	if hasOverlay {
+		info, statErr := sourceDisk.Stat(r, overlay.Path)
+		if statErr != nil {
+			return web.Fail(mapStorageErr(statErr))
+		}
+		if info.Size > maxSourceBytes {
+			return web.Fail(ErrTooLarge)
+		}
+		var overlayMod int64
+		if !info.LastModified.IsZero() {
+			overlayMod = info.LastModified.Unix()
+		}
+		overlayVersion = uint64(info.Size)*1_000_003 ^ uint64(overlayMod)
+	}
+
 	stripICC := transform.EffectiveStripICC(m.cfg.StripICC)
-	keyHash := cacheHash(sourcePath, size, modUnix, &transform, outFormat, qualityKey, stripICC)
+	keyHash := cacheHash(sourcePath, size, modUnix, overlayVersion, &transform, outFormat, qualityKey, stripICC)
 	cacheDisk := m.resolveDisk(r, m.cfg.CacheDisk)
 	cacheRoot := strings.Trim(m.cfg.CachePath, "/")
 	aliasPath := fmt.Sprintf("%s/%s/%s.alias", cacheRoot, sourcePath, keyHash)
@@ -588,6 +605,10 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			}
 		}
 
+		if animatedJob && hasOverlay {
+			return nil, newUnsupportedFormatError("overlay is not supported on animated images; add anim=first to flatten it")
+		}
+
 		// Reject over-budget animated sources before allocating per-frame buffers. Pass-through is
 		// exempt because it never decodes.
 		if animatedJob {
@@ -623,7 +644,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		// real format, and record an alias on the negotiated key for warm requests.
 		serveHash := keyHash
 		if serveFormat != outFormat {
-			serveHash = cacheHash(sourcePath, size, modUnix, &transform, serveFormat, qualityKey, stripICC)
+			serveHash = cacheHash(sourcePath, size, modUnix, overlayVersion, &transform, serveFormat, qualityKey, stripICC)
 		}
 		targetFile := derivativeFile(cacheRoot, sourcePath, derivativeAlias{format: serveFormat, hash: serveHash})
 		if serveHash != keyHash {
@@ -689,6 +710,17 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			processed, applyErr := transform.ApplyWithLimit(img, m.cfg.MaxPixels)
 			if applyErr != nil {
 				return nil, applyErr
+			}
+			if hasOverlay {
+				overlayRaw, overlayErr := sourceDisk.GetWithLimit(workCtx, overlay.Path, maxSourceBytes)
+				if overlayErr != nil {
+					return nil, mapStorageErr(overlayErr)
+				}
+				overlayImg, overlayDecErr := FromBytesWithDriver(overlayRaw, m.cfg.MaxPixels, m.cfg.Driver)
+				if overlayDecErr != nil {
+					return nil, overlayDecErr
+				}
+				processed.Place(overlayImg, overlay.Position, overlay.X, overlay.Y, overlay.Opacity)
 			}
 			if stripICC {
 				processed.StripICC()
@@ -886,13 +918,14 @@ func cacheTagValue(sourcePath string) string {
 	return "img,img:" + hex.EncodeToString(digest[:8])
 }
 
-func cacheHash(sourcePath string, size, modUnix int64, t *Transform, format Format, qualityKey string, stripICC bool) string {
+func cacheHash(sourcePath string, size, modUnix int64, overlayVersion uint64, t *Transform, format Format, qualityKey string, stripICC bool) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(sourcePath))
 	_, _ = h.Write([]byte{0})
-	var buf [16]byte
+	var buf [24]byte
 	binary.LittleEndian.PutUint64(buf[0:8], uint64(size))
 	binary.LittleEndian.PutUint64(buf[8:16], uint64(modUnix))
+	binary.LittleEndian.PutUint64(buf[16:24], overlayVersion)
 	_, _ = h.Write(buf[:])
 	_, _ = h.Write([]byte(t.CacheQuery()))
 	_, _ = h.Write([]byte{0})

@@ -63,7 +63,7 @@ type Transform struct {
 	sharpen          int
 	contrast         int
 	brightness       int
-	gammaHundredths  int // 10..1000; 0 or 100 means identity
+	gammaHundredths  int16 // 10..1000; 0 or 100 means identity
 	saturation       int
 	blur             int
 	pixelate         uint8
@@ -74,7 +74,138 @@ type Transform struct {
 	trimTolerance    int16 // 0 unset, -1 trim=true default, otherwise 1..100
 	stripICCOverride *bool // nil = unset; otherwise icc=strip (true) / icc=keep (false)
 	animFirst        bool  // anim=first
+	extras           *transformExtras
 	expiresAt        int64 // optional unix expiry bound into the HMAC (exp); 0 means unset
+}
+
+type transformExtras struct {
+	border  *borderSpec
+	radius  int
+	pad     *[4]int // top, right, bottom, left
+	overlay *overlaySpec
+}
+
+func editExtras(t *Transform) *transformExtras {
+	if t.extras == nil {
+		t.extras = &transformExtras{}
+		return t.extras
+	}
+	cp := *t.extras
+	t.extras = &cp
+	return t.extras
+}
+
+type borderSpec struct {
+	width int
+	color Color
+}
+
+func (b borderSpec) String() string {
+	if b.color == White {
+		return strconv.Itoa(b.width)
+	}
+	return strconv.Itoa(b.width) + "," + b.color.QueryHex()
+}
+
+type overlaySpec struct {
+	path    string
+	opacity int
+	pos     Position
+	x       int
+	y       int
+}
+
+func (o overlaySpec) String() string {
+	if o.opacity == 100 && o.pos.name == "bottom-right" && o.x == 0 && o.y == 0 {
+		return o.path
+	}
+	return fmt.Sprintf("%s,%d,%s,%d,%d", o.path, o.opacity, o.pos.String(), o.x, o.y)
+}
+
+func parseBorder(value string) (borderSpec, error) {
+	parts := strings.Split(value, ",")
+	if len(parts) > 2 {
+		return borderSpec{}, newInvalidParamError("border must be `<width>` or `<width>,<color>`")
+	}
+	width, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || width < 1 || width > 1000 {
+		return borderSpec{}, newInvalidParamError("border width must be between 1 and 1000")
+	}
+	color := White
+	if len(parts) == 2 {
+		bg, err := ParseBackground(parts[1])
+		if err != nil {
+			return borderSpec{}, err
+		}
+		if bg.Dominant {
+			return borderSpec{}, newInvalidParamError("border color must be a hex color or transparent")
+		}
+		color = bg.Color
+	}
+	return borderSpec{width: width, color: color}, nil
+}
+
+func parsePad(value string) ([4]int, error) {
+	parts := strings.Split(value, ",")
+	if len(parts) != 1 && len(parts) != 2 && len(parts) != 4 {
+		return [4]int{}, newInvalidParamError("pad must have 1, 2, or 4 comma-separated values")
+	}
+	nums := make([]int, len(parts))
+	for i, part := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n < 0 || n > 1000 {
+			return [4]int{}, newInvalidParamError("pad values must be between 0 and 1000")
+		}
+		nums[i] = n
+	}
+	switch len(nums) {
+	case 1:
+		return [4]int{nums[0], nums[0], nums[0], nums[0]}, nil
+	case 2:
+		return [4]int{nums[0], nums[1], nums[0], nums[1]}, nil
+	default:
+		return [4]int{nums[0], nums[1], nums[2], nums[3]}, nil
+	}
+}
+
+func parseOverlay(value string) (overlaySpec, error) {
+	parts := strings.Split(value, ",")
+	if len(parts) == 0 || len(parts) > 5 || strings.TrimSpace(parts[0]) == "" {
+		return overlaySpec{}, newInvalidParamError("overlay must be `<path>[,<opacity>[,<anchor>[,<x>,<y>]]]`")
+	}
+	o := overlaySpec{path: strings.TrimSpace(parts[0]), opacity: 100, pos: BottomRight}
+	if len(parts) >= 2 {
+		opacity, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil || opacity < 0 || opacity > 100 {
+			return overlaySpec{}, newInvalidParamError("overlay opacity must be between 0 and 100")
+		}
+		o.opacity = opacity
+	}
+	if len(parts) >= 3 {
+		pos, err := ParsePosition(parts[2])
+		if err != nil {
+			return overlaySpec{}, err
+		}
+		if pos.custom || pos.name == "smart" {
+			return overlaySpec{}, newInvalidParamError("overlay anchor must be center/top/bottom/left/right or a corner")
+		}
+		o.pos = pos
+	}
+	if len(parts) >= 4 {
+		x, err := strconv.Atoi(strings.TrimSpace(parts[3]))
+		if err != nil || x < -10000 || x > 10000 {
+			return overlaySpec{}, newInvalidParamError("overlay offsets must be between -10000 and 10000")
+		}
+		o.x = x
+	}
+	if len(parts) >= 5 {
+		y, err := strconv.Atoi(strings.TrimSpace(parts[4]))
+		if err != nil || y < -10000 || y > 10000 {
+			return overlaySpec{}, newInvalidParamError("overlay offsets must be between -10000 and 10000")
+		}
+		o.y = y
+	}
+	return o, nil
 }
 
 // Presets maps a preset name to a canonical query string such as "w=200&h=200&fit=cover&fm=auto".
@@ -182,7 +313,7 @@ func (t Transform) Gamma(value float64) Transform {
 	if h == 100 || h <= 0 {
 		t.gammaHundredths = 0
 	} else {
-		t.gammaHundredths = h
+		t.gammaHundredths = int16(h)
 	}
 	return t
 }
@@ -285,6 +416,62 @@ func (t Transform) FirstFrame() Transform {
 // IsFirstFrame reports whether anim=first was requested.
 func (t Transform) IsFirstFrame() bool { return t.animFirst }
 
+// Border draws a solid border of width pixels in color around the output (border).
+func (t Transform) Border(width int, color Color) Transform {
+	editExtras(&t).border = &borderSpec{width: width, color: color}
+	return t
+}
+
+// Radius rounds the output corners with radius pixels (radius).
+func (t Transform) Radius(radius int) Transform {
+	editExtras(&t).radius = max(0, radius)
+	return t
+}
+
+// Pad adds background padding around the output (pad=t,r,b,l).
+func (t Transform) Pad(top, right, bottom, left int) Transform {
+	if top != 0 || right != 0 || bottom != 0 || left != 0 {
+		pad := [4]int{top, right, bottom, left}
+		editExtras(&t).pad = &pad
+	} else {
+		editExtras(&t).pad = nil
+	}
+	return t
+}
+
+// Overlay places an overlay image from the source disk (overlay=<path>,...).
+func (t Transform) Overlay(assetPath string, opacity int, pos Position, x, y int) Transform {
+	editExtras(&t).overlay = &overlaySpec{
+		path:    assetPath,
+		opacity: clampInt(opacity, 0, 100),
+		pos:     pos,
+		x:       x,
+		y:       y,
+	}
+	return t
+}
+
+// OverlayPlacement describes a resolved overlay request.
+type OverlayPlacement struct {
+	// Path is the overlay asset path on the source disk.
+	Path string
+	// Opacity is the overlay opacity 0..100.
+	Opacity int
+	// Position is the anchor used to place the overlay.
+	Position Position
+	// X and Y are pixel offsets from the anchor.
+	X, Y int
+}
+
+// OverlayPlacement returns the resolved overlay placement and whether overlay is set.
+func (t Transform) OverlayPlacement() (OverlayPlacement, bool) {
+	if t.extras == nil || t.extras.overlay == nil {
+		return OverlayPlacement{}, false
+	}
+	o := t.extras.overlay
+	return OverlayPlacement{Path: o.path, Opacity: o.opacity, Position: o.pos, X: o.x, Y: o.y}, true
+}
+
 // EffectiveStripICC resolves the URL icc override against the configured default.
 func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 	if t.stripICCOverride != nil {
@@ -302,7 +489,8 @@ func (t Transform) IsIdentity() bool {
 		t.sharpen == 0 && t.contrast == 0 && t.brightness == 0 &&
 		(t.gammaHundredths == 0 || t.gammaHundredths == 100) &&
 		t.saturation == 0 && t.blur == 0 && t.pixelate == 0 && len(t.filters) == 0 &&
-		t.format == "" && t.quality == 0 && t.autoQuality == 0 && !t.animFirst
+		t.format == "" && t.quality == 0 && t.autoQuality == 0 && !t.animFirst &&
+		t.extras == nil
 }
 
 // ExpiresAt sets the signed URL expiry as a unix timestamp (exp), or clears it when unix is 0.
@@ -375,7 +563,7 @@ func (t Transform) queryWith(includeExp bool) string {
 		push("brightness", strconv.Itoa(t.brightness))
 	}
 	if t.gammaHundredths > 0 && t.gammaHundredths != 100 {
-		push("gamma", formatHundredths(t.gammaHundredths))
+		push("gamma", formatHundredths(int(t.gammaHundredths)))
 	}
 	if t.saturation != 0 {
 		push("saturation", strconv.Itoa(t.saturation))
@@ -412,6 +600,25 @@ func (t Transform) queryWith(includeExp bool) string {
 	if t.animFirst {
 		push("anim", "first")
 	}
+	if t.extras != nil {
+		if t.extras.border != nil {
+			push("border", t.extras.border.String())
+		}
+		if t.extras.radius > 0 {
+			push("radius", strconv.Itoa(t.extras.radius))
+		}
+		if t.extras.pad != nil {
+			p := *t.extras.pad
+			if p[0] == p[1] && p[1] == p[2] && p[2] == p[3] {
+				push("pad", strconv.Itoa(p[0]))
+			} else {
+				push("pad", fmt.Sprintf("%d,%d,%d,%d", p[0], p[1], p[2], p[3]))
+			}
+		}
+		if t.extras.overlay != nil {
+			push("overlay", t.extras.overlay.String())
+		}
+	}
 	if includeExp && t.expiresAt > 0 {
 		push("exp", strconv.FormatInt(t.expiresAt, 10))
 	}
@@ -423,7 +630,7 @@ func (t Transform) queryWith(includeExp bool) string {
 var paramOrder = []string{
 	"w", "h", "dpr", "fit", "pos", "crop", "trim", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
-	"filter", "fm", "q", "icc", "anim", "exp",
+	"filter", "fm", "q", "icc", "anim", "border", "radius", "pad", "overlay", "exp",
 }
 
 func knownParam(key string) bool {
@@ -646,7 +853,7 @@ func applyParam(t *Transform, key, val string) error {
 		}
 		h := int(math.Round(g * 100.0))
 		if h != 100 {
-			t.gammaHundredths = h
+			t.gammaHundredths = int16(h)
 		}
 	case "saturation":
 		v, err := strconv.Atoi(strings.TrimSpace(val))
@@ -715,6 +922,35 @@ func applyParam(t *Transform, key, val string) error {
 		default:
 			return newInvalidParamError(fmt.Sprintf("anim must be first, not %q", val))
 		}
+	case "border":
+		b, err := parseBorder(val)
+		if err != nil {
+			return err
+		}
+		editExtras(t).border = &b
+	case "radius":
+		v, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || v < 0 || v > 1000 {
+			return newInvalidParamError("radius must be between 0 and 1000")
+		}
+		editExtras(t).radius = v
+	case "pad":
+		pad, err := parsePad(val)
+		if err != nil {
+			return err
+		}
+		if pad != [4]int{} {
+			editExtras(t).pad = &pad
+		}
+	case "overlay":
+		overlay, err := parseOverlay(val)
+		if err != nil {
+			return err
+		}
+		if _, err := NormalizePath(overlay.path); err != nil {
+			return err
+		}
+		editExtras(t).overlay = &overlay
 	case "exp":
 		v, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
 		if err != nil || v <= 0 {
@@ -799,6 +1035,11 @@ func (t Transform) Validate(cfg Config) error {
 	}
 	if t.quality != 0 && (t.quality < 1 || t.quality > 100) {
 		return newInvalidParamError("q must be between 1 and 100")
+	}
+	if t.extras != nil && t.extras.overlay != nil {
+		if _, err := NormalizePath(t.extras.overlay.path); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -969,6 +1210,33 @@ func (t Transform) ApplyWithLimit(img *Image, maxPixels uint64) (*Image, error) 
 	}
 	for _, f := range t.filters {
 		img.Filter(f)
+	}
+
+	// 5. Padding, border and rounded corners frame the finished image.
+	if t.extras != nil && (t.extras.pad != nil || t.extras.border != nil || t.extras.radius > 0) {
+		top, right, bottom, left := 0, 0, 0, 0
+		if t.extras.pad != nil {
+			top, right, bottom, left = t.extras.pad[0], t.extras.pad[1], t.extras.pad[2], t.extras.pad[3]
+		}
+		borderWidth := 0
+		if t.extras.border != nil {
+			borderWidth = t.extras.border.width
+		}
+		outW := img.Width() + left + right + 2*borderWidth
+		outH := img.Height() + top + bottom + 2*borderWidth
+		if maxPixels > 0 && uint64(outW)*uint64(outH) > maxPixels {
+			return nil, newTooLargeError(outW, outH, maxPixels)
+		}
+		if t.extras.pad != nil {
+			fill := bg.Resolve(img.nrgba)
+			img.Pad(top, right, bottom, left, fill)
+		}
+		if t.extras.border != nil {
+			img.Pad(borderWidth, borderWidth, borderWidth, borderWidth, t.extras.border.color)
+		}
+		if t.extras.radius > 0 {
+			img.RoundCorners(t.extras.radius)
+		}
 	}
 
 	if img.err != nil {
