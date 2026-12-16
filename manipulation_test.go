@@ -798,6 +798,32 @@ func TestProgressiveQueryAndDriverSupport(t *testing.T) {
 	}
 }
 
+func TestFacePositionUsesSkinRegion(t *testing.T) {
+	t.Parallel()
+	if pos, err := image.ParsePosition("face"); err != nil || pos.String() != "face" {
+		t.Fatalf("ParsePosition(face) = %v, %v", pos, err)
+	}
+	tr := image.NewTransform().Position(image.Face)
+	if tr.Query() != "pos=face" {
+		t.Fatalf("Query() = %q, want pos=face", tr.Query())
+	}
+	base := image.NewCanvasWithColor(100, 100, image.RGB(30, 80, 200))
+	skin := color.NRGBA{R: 224, G: 172, B: 140, A: 255}
+	for y := range 20 {
+		for x := range 20 {
+			base.NRGBA().SetNRGBA(x, y, skin)
+		}
+	}
+	face := base.Clone().CoverAt(50, 25, image.Face).NRGBA().NRGBAAt(1, 1)
+	if face.R < 200 || face.G < 150 {
+		t.Fatalf("face crop pixel = %v, want skin region", face)
+	}
+	center := base.Clone().CoverAt(50, 25, image.Center).NRGBA().NRGBAAt(1, 1)
+	if center.B < 150 || center.R > 100 {
+		t.Fatalf("center crop pixel = %v, want blue region", center)
+	}
+}
+
 func TestBorderRadiusPadAndOverlayQueryContract(t *testing.T) {
 	t.Parallel()
 	tr := image.NewTransform().Width(10).Border(2, image.RGB(255, 0, 0)).Radius(3).Pad(1, 2, 3, 4).Overlay("logo.png", 50, image.TopLeft, 4, 5)
