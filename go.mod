@@ -7,7 +7,7 @@ require (
 	github.com/disintegration/imaging v1.6.2
 	github.com/gen2brain/avif v0.6.0
 	github.com/gen2brain/webp v0.6.4
-	go.laravel.com v0.3.1-0.20261215155303-a2d7346257b1
+	go.laravel.com v0.4.0
 	go.n16f.net/thumbhash v1.1.0
 	golang.org/x/image v0.49.0
 	golang.org/x/sync v0.25.0
