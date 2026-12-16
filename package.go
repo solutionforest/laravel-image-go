@@ -595,6 +595,9 @@ func (m *Manager) show(r *web.Request) *web.Response {
 	if valErr := transform.Validate(&m.cfg); valErr != nil {
 		return web.Fail(valErr)
 	}
+	if addonName, _, addonSelected := transform.AddonSpec(); addonSelected && !hasAddon(addonName) {
+		return web.Fail(newInvalidParamError(fmt.Sprintf("unknown addon %q", addonName)))
+	}
 	autoWidthRequested := transform.IsAutoWidth()
 	if autoWidthRequested {
 		transform = transform.WithResolvedWidth(resolveAutoWidth(r, &m.cfg))
@@ -787,6 +790,11 @@ func (m *Manager) show(r *web.Request) *web.Response {
 		if animatedJob && hasOverlay {
 			return nil, newUnsupportedFormatError("overlay is not supported on animated images; add anim=first to flatten it")
 		}
+		if animatedJob {
+			if _, _, ok := transform.AddonSpec(); ok {
+				return nil, newUnsupportedFormatError("addons are not supported on animated images; add anim=first to flatten it")
+			}
+		}
 
 		// Reject over-budget animated sources before allocating per-frame buffers. Pass-through is
 		// exempt because it never decodes.
@@ -904,6 +912,20 @@ func (m *Manager) show(r *web.Request) *web.Response {
 					return nil, overlayDecErr
 				}
 				processed.Place(overlayImg, overlay.Position, overlay.X, overlay.Y, overlay.Opacity)
+			}
+			if addonName, addonOpts, ok := transform.AddonSpec(); ok {
+				addon, found := lookupAddon(addonName)
+				if !found {
+					return nil, newInvalidParamError(fmt.Sprintf("unknown addon %q", addonName))
+				}
+				var addonErr error
+				processed, addonErr = addon.Apply(workCtx, processed, addonOpts)
+				if addonErr != nil {
+					return nil, addonErr
+				}
+				if processed == nil {
+					return nil, errors.New("image: addon returned a nil image")
+				}
 			}
 			if stripICC {
 				processed.StripICC()

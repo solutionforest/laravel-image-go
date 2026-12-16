@@ -2,6 +2,7 @@ package image_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	stdimage "image"
@@ -855,6 +856,50 @@ func TestTIFFRoundTripsAndParses(t *testing.T) {
 	}
 	if w, h := decoded.Dimensions(); w != 4 || h != 4 {
 		t.Fatalf("decoded TIFF dimensions = %dx%d", w, h)
+	}
+}
+
+type paintAddon struct{}
+
+func (paintAddon) Name() string { return "test-paint" }
+
+func (paintAddon) Apply(_ context.Context, img *image.Image, options string) (*image.Image, error) {
+	if options == "bad" {
+		return nil, image.ErrInvalidParameter
+	}
+	img.NRGBA().SetNRGBA(0, 0, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	return img, nil
+}
+
+func TestAddonRegistryAndQueryContract(t *testing.T) {
+	t.Parallel()
+	parsed, _, err := image.ParseTransform("addon=removebg&addon_opt=mode%3Dfast")
+	if err != nil {
+		t.Fatalf("ParseTransform: %v", err)
+	}
+	name, opts, ok := parsed.AddonSpec()
+	if !ok || name != "removebg" || opts != "mode=fast" || parsed.Query() != "addon=removebg&addon_opt=mode%3Dfast" {
+		t.Fatalf("addon parsed = %q %q %v, query %q", name, opts, ok, parsed.Query())
+	}
+	if _, _, orphanErr := image.ParseTransform("addon_opt=orphan"); !errors.Is(orphanErr, image.ErrInvalidParameter) {
+		t.Fatalf("orphan addon_opt err = %v", orphanErr)
+	}
+	if _, _, badNameErr := image.ParseTransform("addon=bad/name"); !errors.Is(badNameErr, image.ErrInvalidParameter) {
+		t.Fatalf("bad addon name err = %v", badNameErr)
+	}
+	if regErr := image.RegisterAddon(paintAddon{}); regErr != nil {
+		t.Fatalf("RegisterAddon: %v", regErr)
+	}
+	t.Cleanup(func() { image.UnregisterAddon("test-paint") })
+	img, err := image.NewCanvasWithColor(2, 2, image.Black).ApplyAddon(context.Background(), "test-paint", "")
+	if err != nil {
+		t.Fatalf("ApplyAddon: %v", err)
+	}
+	if c := img.NRGBA().NRGBAAt(0, 0); c.R != 255 || c.G != 255 || c.B != 255 {
+		t.Fatalf("addon pixel = %v, want white", c)
+	}
+	if _, err := image.NewCanvas(1, 1).ApplyAddon(context.Background(), "missing-addon", ""); err == nil {
+		t.Fatal("expected unknown addon error")
 	}
 }
 
