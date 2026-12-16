@@ -15,7 +15,7 @@ Crop, resize, sharpen, adjust contrast, and apply filters through either a fluen
 [Documentation](https://solutionforest.github.io/laravel-image-go/) · [Quick start](https://solutionforest.github.io/laravel-image-go/#quick-start) · [Signed image URLs](https://solutionforest.github.io/laravel-image-go/#signed-urls)
 
 > **Table of Contents**
-> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Performance](#performance) · [Configuration](#configuration) · [Drivers](#image-drivers-built-in-and-custom) · [libvips](#optional-libvips-driver-throughput-builds) · [Quality & Testing](#quality--testing)
+> [Highlights](#highlights) · [Why This Library?](#why-this-library) · [Compatibility](#compatibility) · [Quick Start](#quick-start) · [Fluent API](#fluent-manipulation-api) · [Dynamic Signed URLs](#dynamic-on-the-fly-signed-urls) · [Performance](#performance) · [Configuration](#configuration) · [Drivers](#image-drivers-built-in-and-custom) · [libvips](#optional-libvips-driver-throughput-builds) · [Quality & Testing](#quality--testing)
 
 ---
 
@@ -45,6 +45,18 @@ Neither official `go.laravel.com` (v0.4) nor `laravel-rust` (v0.4) ships a first
 | Disk cache + `singleflight` + weak `ETag`/304 + `image:clear` | No | No | **Yes** |
 | Pluggable `Driver` & custom `Transformation` hooks | Yes | No | **Yes** (pure Go default, built-in libvips opt-in) |
 | Identical signed URL contract with Laravel Rust | No | No | **Yes (shared golden vectors)** |
+
+---
+
+## Compatibility
+
+| `laravel-image-go` | `go.laravel.com` | Go |
+| --- | --- | --- |
+| `main` (next release) | 0.4 | 1.27.5+ |
+| `v0.2.0` | 0.3 | 1.27.5+ |
+| `v0.1.0` | 0.2 | 1.27.4+ |
+
+The library tracks Laravel Go minor releases; because `go.laravel.com` is pre-1.0, each new minor requires a matching library release.
 
 ---
 
