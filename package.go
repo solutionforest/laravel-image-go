@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -142,12 +143,54 @@ func (c *Config) Validate() error {
 type Manager struct {
 	configure []func(cfg *Config)
 	cfg       Config
+	metrics   routeMetrics
 	flights   singleflight.Group
 	semOnce   sync.Once
 	sem       chan struct{}
 	memOnce   sync.Once
 	mem       *lruCache
 	meta      *metaCache
+}
+
+// Metrics is a snapshot of the signed dynamic route counters.
+type Metrics struct {
+	Requests    uint64
+	CacheHits   uint64
+	CacheMisses uint64
+	Transforms  uint64
+	Errors      uint64
+	BytesServed uint64
+}
+
+type routeMetrics struct {
+	requests    atomic.Uint64
+	cacheHits   atomic.Uint64
+	cacheMisses atomic.Uint64
+	transforms  atomic.Uint64
+	errors      atomic.Uint64
+	bytesServed atomic.Uint64
+}
+
+// Metrics returns a snapshot of the route counters.
+func (m *Manager) Metrics() Metrics {
+	return Metrics{
+		Requests:    m.metrics.requests.Load(),
+		CacheHits:   m.metrics.cacheHits.Load(),
+		CacheMisses: m.metrics.cacheMisses.Load(),
+		Transforms:  m.metrics.transforms.Load(),
+		Errors:      m.metrics.errors.Load(),
+		BytesServed: m.metrics.bytesServed.Load(),
+	}
+}
+
+// ResetMetrics resets the route counters to zero.
+func (m *Manager) ResetMetrics() {
+	m.metrics.requests.Store(0)
+	m.metrics.cacheHits.Store(0)
+	m.metrics.cacheMisses.Store(0)
+	m.metrics.transforms.Store(0)
+	m.metrics.errors.Store(0)
+	m.metrics.bytesServed.Store(0)
 }
 
 // New constructs a new Laravel Go image Package ready for laravel.Options{Packages: ...}.
@@ -276,7 +319,7 @@ func (m *Manager) Register(app *laravel.Registrar) error {
 		})
 	}
 
-	app.Commands(&clearCommand{manager: m})
+	app.Commands(&clearCommand{manager: m}, &warmCommand{manager: m})
 
 	return nil
 }
@@ -303,6 +346,67 @@ func (cmd *clearCommand) Run(ctx context.Context, c *console.Console) error {
 		c.Successf("Cleared cached images for %q.", target)
 	} else {
 		c.Success("Cleared all cached images.")
+	}
+	return nil
+}
+
+type warmCommand struct {
+	manager *Manager
+}
+
+func (*warmCommand) Name() string { return "image:warm" }
+func (*warmCommand) Description() string {
+	return "Pre-generate and cache a transformed image derivative"
+}
+
+func (*warmCommand) Arguments() []laravel.Argument {
+	return []laravel.Argument{
+		{Name: "path", Description: "Source image path (for example photos/hero.jpg)"},
+		{Name: "query", Description: "Optional transform query (for example p=thumb or w=800&fit=cover)"},
+	}
+}
+
+func (cmd *warmCommand) Run(ctx context.Context, c *console.Console) error {
+	if len(c.Args) == 0 || c.Args[0] == "" {
+		return newInvalidParamError("image:warm requires a source image path")
+	}
+	query := ""
+	if len(c.Args) > 1 {
+		query = c.Args[1]
+	}
+	if err := cmd.manager.Warm(ctx, c.Args[0], query); err != nil {
+		return err
+	}
+	c.Successf("Warmed image derivative for %q.", c.Args[0])
+	return nil
+}
+
+// Warm generates and stores a derivative for sourcePath with query, reusing the full dynamic
+// route pipeline (signature parsing, validation, transform, encoding and cache write).
+func (m *Manager) Warm(ctx context.Context, sourcePath, query string) error {
+	norm, err := NormalizePath(sourcePath)
+	if err != nil {
+		return err
+	}
+	transform, _, err := ParseTransformWithPresets(query, m.cfg.Presets, m.cfg.PresetsOnly)
+	if err != nil {
+		return err
+	}
+	if valErr := transform.Validate(&m.cfg); valErr != nil {
+		return valErr
+	}
+	signed, err := m.URL(norm, transform)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, signed, http.NoBody)
+	if err != nil {
+		return err
+	}
+	req.SetPathValue("path", norm)
+	resp := m.show(web.NewRequest(req)) //nolint:contextcheck // request carries the caller context
+	if resp != nil && resp.Status >= 400 {
+		return fmt.Errorf("image:warm: derivative request failed with status %d", resp.Status)
 	}
 	return nil
 }
@@ -464,7 +568,17 @@ func (m *Manager) verifySignature(sourcePath string, t Transform, sig string) bo
 }
 
 // Show is the Laravel Go handler serving signed dynamic transforms at GET /img/{path...}.
+// Show serves signed dynamic image transforms at GET /img/{path...}.
 func (m *Manager) Show(r *web.Request) *web.Response {
+	m.metrics.requests.Add(1)
+	resp := m.show(r)
+	if resp != nil && resp.Status >= 400 {
+		m.metrics.errors.Add(1)
+	}
+	return resp
+}
+
+func (m *Manager) show(r *web.Request) *web.Response {
 	rawPath := r.PathValue("path")
 	sourcePath, err := NormalizePath(rawPath)
 	if err != nil {
@@ -582,6 +696,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		return m.notModifiedResponse(etag, varyAccept, varyHints, maxAge, cacheTags)
 	}
 	if data, ok := cachedDerivative(r, mem, cacheDisk, derivativeFile(cacheRoot, sourcePath, served)); ok {
+		m.metrics.cacheHits.Add(1)
 		return m.buildResponse(data, served.format, etag, varyAccept, varyHints, maxAge, cacheTags)
 	}
 
@@ -591,6 +706,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 	// result.
 	workCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 	defer cancel()
+	m.metrics.cacheMisses.Add(1)
 	val, flightErr, _ := m.flights.Do(keyHash, func() (any, error) {
 		// A concurrent winner may have written the alias and derivative while we waited.
 		served := derivativeAlias{format: outFormat, hash: keyHash}
@@ -598,6 +714,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			served = alias
 		}
 		if data, ok := cachedDerivative(workCtx, mem, cacheDisk, derivativeFile(cacheRoot, sourcePath, served)); ok {
+			m.metrics.cacheHits.Add(1)
 			return derivativeResult{data: data, format: served.format, hash: served.hash}, nil
 		}
 
@@ -805,6 +922,7 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 		if encErr != nil {
 			return nil, encErr
 		}
+		m.metrics.transforms.Add(1)
 		if metaMode := transform.MetadataMode(); metaMode != "" {
 			encoded, encErr = spliceMetadata(raw, encoded, serveFormat, metaMode)
 			if encErr != nil {
