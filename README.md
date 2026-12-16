@@ -231,6 +231,7 @@ flowchart LR
 | `anim` | `first` | Explicitly flatten an animated GIF/WebP to its first frame. Without it, identity requests serve the animated original verbatim and GIF→GIF resizes keep every frame |
 | `p` | a name from `IMAGE_PRESETS` | Expands the named preset first; explicit params override it |
 | `exp` | positive unix timestamp | Optional expiry bound into the HMAC; `403` once passed |
+| `progressive` | `true` or `false` | Enable progressive JPEG or interlaced PNG output (requires `IMAGE_DRIVER=vips`; pure driver returns 400) |
 | `border` | `<width>[,<color>]` | Draw a solid border (`1..=1000` px) in a hex/`transparent` color (default white) around the output |
 | `radius` | `0..=1000` | Round the output corners with an anti-aliased alpha mask |
 | `pad` | `<all>` or `<v>,<h>` or `<t>,<r>,<b>,<l>` | Expand the canvas around the output using the `bg` color (default transparent) |
@@ -336,7 +337,7 @@ All settings load automatically from `IMAGE_*` environment variables and can be 
 - The pure-Go driver keeps ICC for JPEG/PNG/WebP. The `gen2brain/avif` encoder does not embed ICC profiles, so when `fm=auto` (including presets and the default `IMAGE_FORMAT`) resolves to AVIF while `icc` is kept and the source carries a non-sRGB profile (Display P3, Adobe RGB, …), the route serves WebP instead so colours are preserved. An explicit `fm=avif` is still honoured and drops the profile (documented limitation); `icc=strip` makes AVIF safe.
 - Animated GIF and WebP are resized frame-by-frame; `fm=webp` produces animated WebP and `fm=gif` produces animated GIF. Negotiated/defaulted formats keep animation instead of flattening.
 
-> **Progressive JPEG / interlaced PNG:** not supported by the pure-Go stdlib encoders (`image/jpeg`, `image/png`), so no `IMAGE_PROGRESSIVE` option is offered for the default driver. Use a custom `Driver`, or the optional [libvips driver](#optional-libvips-driver-throughput-builds), if you need progressive/interlaced output.
+> **Progressive JPEG / interlaced PNG:** supported with `progressive=true` when the optional [libvips driver](#optional-libvips-driver-throughput-builds) is active (`-tags vips` + `IMAGE_DRIVER=vips`). The default pure-Go stdlib encoders have no progressive encoder and return a clear `400` (`UnsupportedFormat`).
 
 ---
 

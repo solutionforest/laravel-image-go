@@ -80,11 +80,12 @@ type Transform struct {
 }
 
 type transformExtras struct {
-	border  *borderSpec
-	radius  int
-	pad     *[4]int // top, right, bottom, left
-	overlay *overlaySpec
-	remote  string
+	border      *borderSpec
+	radius      int
+	pad         *[4]int // top, right, bottom, left
+	overlay     *overlaySpec
+	remote      string
+	progressive bool
 }
 
 func editExtras(t *Transform) *transformExtras {
@@ -505,6 +506,23 @@ func (t Transform) RemoteURL() (string, bool) {
 	return t.extras.remote, true
 }
 
+// Progressive enables progressive JPEG or interlaced PNG output (progressive=true).
+func (t Transform) Progressive(enabled bool) Transform {
+	if enabled {
+		editExtras(&t).progressive = true
+	} else if t.extras != nil {
+		cp := *t.extras
+		cp.progressive = false
+		t.extras = &cp
+	}
+	return t
+}
+
+// IsProgressive reports whether progressive/interlaced output was requested.
+func (t Transform) IsProgressive() bool {
+	return t.extras != nil && t.extras.progressive
+}
+
 // EffectiveStripICC resolves the URL icc override against the configured default.
 func (t Transform) EffectiveStripICC(defaultStrip bool) bool {
 	if t.stripICCOverride != nil {
@@ -653,6 +671,9 @@ func (t Transform) queryWith(includeExp bool) string {
 		if t.extras.overlay != nil {
 			push("overlay", t.extras.overlay.String())
 		}
+		if t.extras.progressive {
+			push("progressive", "true")
+		}
 		if t.extras.remote != "" {
 			push("remote", percentEncodeQuery(t.extras.remote))
 		}
@@ -668,7 +689,7 @@ func (t Transform) queryWith(includeExp bool) string {
 var paramOrder = []string{
 	"w", "h", "dpr", "fit", "pos", "crop", "trim", "bg", "rot", "flip", "sharpen",
 	"contrast", "brightness", "gamma", "saturation", "blur", "pixelate",
-	"filter", "fm", "q", "icc", "anim", "border", "radius", "pad", "overlay", "remote", "exp",
+	"filter", "fm", "q", "icc", "anim", "progressive", "border", "radius", "pad", "overlay", "remote", "exp",
 }
 
 func knownParam(key string) bool {
@@ -965,6 +986,19 @@ func applyParam(t *Transform, key, val string) error {
 			t.animFirst = true
 		default:
 			return newInvalidParamError(fmt.Sprintf("anim must be first, not %q", val))
+		}
+	case "progressive":
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "true", "1":
+			editExtras(t).progressive = true
+		case "false", "0":
+			if t.extras != nil {
+				cp := *t.extras
+				cp.progressive = false
+				t.extras = &cp
+			}
+		default:
+			return newInvalidParamError(fmt.Sprintf("progressive must be true or false, not %q", val))
 		}
 	case "border":
 		b, err := parseBorder(val)

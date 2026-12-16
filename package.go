@@ -756,6 +756,10 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			return nil, workCtx.Err()
 		}
 
+		progressive := transform.IsProgressive()
+		if progressive && (animatedJob || (serveFormat != JPEG && serveFormat != PNG)) {
+			return nil, newUnsupportedFormatError("progressive applies to static JPEG/PNG output only")
+		}
 		var encoded []byte
 		var encErr error
 		if animatedJob {
@@ -789,13 +793,13 @@ func (m *Manager) Show(r *web.Request) *web.Response {
 			}
 			switch {
 			case autoQuality != "":
-				encoded, encErr = processed.EncodeAuto(serveFormat, autoQuality)
+				encoded, encErr = processed.EncodeAutoWithOptions(serveFormat, autoQuality, progressive)
 			case serveFormat == PNG && transform.OutputQuality() == 0:
 				// PNG is palette-quantized only when the URL asks for it (q=1..99 or q=auto*);
 				// the configured default quality never makes PNG output lossy.
-				encoded, encErr = processed.Encode(serveFormat, 100)
+				encoded, encErr = processed.EncodeWithOptions(serveFormat, 100, progressive)
 			default:
-				encoded, encErr = processed.Encode(serveFormat, outQuality)
+				encoded, encErr = processed.EncodeWithOptions(serveFormat, outQuality, progressive)
 			}
 		}
 		if encErr != nil {

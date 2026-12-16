@@ -308,7 +308,16 @@ func vipsImageToNRGBA(image *vips.Image) (*stdimage.NRGBA, error) {
 // Encode encodes img into format. JPEG/PNG/WebP use libvips savers, and AVIF uses libheif (AV1)
 // when available. GIF and BMP use the pure encoder. The outer Image.Encode call attaches the ICC
 // profile for JPEG/PNG/WebP, matching the pure driver; AVIF carries no ICC in either backend.
-func (VipsDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byte, error) {
+func (d VipsDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byte, error) {
+	return d.encodeVips(img, format, quality, false)
+}
+
+// EncodeProgressive encodes progressive JPEG or interlaced PNG output with libvips.
+func (d VipsDriver) EncodeProgressive(img *stdimage.NRGBA, format Format, quality int) ([]byte, error) {
+	return d.encodeVips(img, format, quality, true)
+}
+
+func (VipsDriver) encodeVips(img *stdimage.NRGBA, format Format, quality int, progressive bool) ([]byte, error) {
 	err := initVips()
 	if err != nil {
 		return nil, err
@@ -355,7 +364,7 @@ func (VipsDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byt
 
 	switch format {
 	case JPEG:
-		buf, err := srgb.JpegsaveBuffer(&vips.JpegsaveBufferOptions{Q: q, Keep: vips.KeepNone})
+		buf, err := srgb.JpegsaveBuffer(&vips.JpegsaveBufferOptions{Q: q, Keep: vips.KeepNone, Interlace: progressive})
 		if err != nil {
 			return nil, newEncodeError(err.Error())
 		}
@@ -363,6 +372,7 @@ func (VipsDriver) Encode(img *stdimage.NRGBA, format Format, quality int) ([]byt
 	case PNG:
 		options := vips.DefaultPngsaveBufferOptions()
 		options.Keep = vips.KeepNone
+		options.Interlace = progressive
 		buf, err := srgb.PngsaveBuffer(options)
 		if err != nil {
 			return nil, newEncodeError(err.Error())

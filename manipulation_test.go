@@ -782,6 +782,22 @@ func TestRemoteSourceQueryEncodingRoundTrips(t *testing.T) {
 	}
 }
 
+func TestProgressiveQueryAndDriverSupport(t *testing.T) {
+	t.Parallel()
+	tr := image.NewTransform().Progressive(true)
+	if got := tr.Query(); got != "progressive=true" {
+		t.Fatalf("Query() = %q, want progressive=true", got)
+	}
+	parsed, _, err := image.ParseTransform("progressive=true")
+	if err != nil || !parsed.IsProgressive() || parsed.Query() != "progressive=true" {
+		t.Fatalf("parsed progressive = %v, %q, %v", parsed.IsProgressive(), parsed.Query(), err)
+	}
+	img := image.NewCanvasWithColor(4, 4, image.RGB(1, 2, 3))
+	if _, encErr := img.EncodeWithOptions(image.JPEG, 80, true); !errors.Is(encErr, image.ErrUnsupportedFormat) {
+		t.Fatalf("pure progressive encode err = %v, want ErrUnsupportedFormat", encErr)
+	}
+}
+
 func TestBorderRadiusPadAndOverlayQueryContract(t *testing.T) {
 	t.Parallel()
 	tr := image.NewTransform().Width(10).Border(2, image.RGB(255, 0, 0)).Radius(3).Pad(1, 2, 3, 4).Overlay("logo.png", 50, image.TopLeft, 4, 5)
