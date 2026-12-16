@@ -95,7 +95,7 @@ func TestFormatPositionFlipFitFilterAndCropParsing(t *testing.T) {
 	if image.Format("unknown").MimeType() != "application/octet-stream" {
 		t.Fatal("unknown format mime fallback mismatch")
 	}
-	if _, err := image.ParseFormat("tiff"); !errors.Is(err, image.ErrInvalidParameter) {
+	if _, err := image.ParseFormat("heic"); !errors.Is(err, image.ErrInvalidParameter) {
 		t.Fatalf("expected invalid format error, got %v", err)
 	}
 	if f, ok := image.FormatFromPath("dir/photo.JPEG"); !ok || f != image.JPEG {
@@ -836,6 +836,25 @@ func TestMetadataModeQueryContract(t *testing.T) {
 	}
 	if _, _, err := image.ParseTransform("metadata=bogus"); !errors.Is(err, image.ErrInvalidParameter) {
 		t.Fatalf("bad metadata err = %v", err)
+	}
+}
+
+func TestTIFFRoundTripsAndParses(t *testing.T) {
+	t.Parallel()
+	parsed, _, err := image.ParseTransform("fm=tiff")
+	if err != nil || parsed.Query() != "fm=tiff" {
+		t.Fatalf("fm=tiff parse = %q, %v", parsed.Query(), err)
+	}
+	data, err := image.NewCanvasWithColor(4, 4, image.RGB(10, 20, 30)).Encode(image.TIFF, 80)
+	if err != nil {
+		t.Fatalf("TIFF encode: %v", err)
+	}
+	decoded, err := image.FromBytes(data)
+	if err != nil {
+		t.Fatalf("TIFF decode: %v", err)
+	}
+	if w, h := decoded.Dimensions(); w != 4 || h != 4 {
+		t.Fatalf("decoded TIFF dimensions = %dx%d", w, h)
 	}
 }
 

@@ -324,7 +324,7 @@ func (VipsDriver) encodeVips(img *stdimage.NRGBA, format Format, quality int, pr
 	}
 	q := clampInt(quality, 1, 100)
 	switch format {
-	case GIF, BMP:
+	case GIF, BMP, TIFF:
 		return PureGoDriver{}.Encode(img, format, quality)
 	case JPEG, PNG, WebP, AVIF:
 	default:

@@ -23,6 +23,8 @@ const (
 	GIF Format = "gif"
 	// BMP image format (image/bmp, .bmp).
 	BMP Format = "bmp"
+	// TIFF image format (image/tiff, .tiff).
+	TIFF Format = "tiff"
 )
 
 // OutputFormat represents a URL fm= preference: either FormatAuto or a concrete Format.
@@ -53,6 +55,8 @@ func (f Format) MimeType() string {
 		return "image/gif"
 	case BMP:
 		return "image/bmp"
+	case TIFF:
+		return "image/tiff"
 	default:
 		return "application/octet-stream"
 	}
@@ -73,8 +77,10 @@ func ParseFormat(s string) (Format, error) {
 		return GIF, nil
 	case "bmp":
 		return BMP, nil
+	case "tif", "tiff":
+		return TIFF, nil
 	default:
-		return "", newInvalidParamError(fmt.Sprintf("format must be jpg, png, webp, avif, gif, or bmp, not %q", s))
+		return "", newInvalidParamError(fmt.Sprintf("format must be jpg, png, webp, avif, gif, bmp, or tiff, not %q", s))
 	}
 }
 
