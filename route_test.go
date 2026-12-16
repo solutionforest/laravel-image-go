@@ -1037,7 +1037,7 @@ func TestGetRouteAnswersHead(t *testing.T) {
 		t.Fatalf("GET = %d: %s", getRes.Status, getRes.Body)
 	}
 
-	// Routes are matched per HTTP method in framework v0.3; a `Get` route must still answer `HEAD`.
+	// Routes are matched per HTTP method in framework v0.4; a `Get` route must still answer `HEAD`.
 	headRes := client.Head("http://localhost" + signedURL)
 	if headRes.Status != http.StatusOK {
 		t.Fatalf("HEAD = %d: %s", headRes.Status, headRes.Body)
