@@ -414,3 +414,138 @@ func putU24(dst []byte, v uint32) {
 	dst[1] = byte(v >> 8)
 	dst[2] = byte(v >> 16)
 }
+
+// spliceMetadata copies preserved metadata segments from source into encoded output.
+// JPEG: APP1 XMP/EXIF, APP11 (JUMBF/C2PA) and APP13 (IPTC) segments are copied after SOI;
+// "copyright" excludes full EXIF and keeps XMP/APP11/APP13. PNG: text/eXIf/caBX chunks are
+// copied before IEND. Other formats reject keep/copyright with ErrUnsupportedFormat.
+func spliceMetadata(source, encoded []byte, format Format, mode string) ([]byte, error) {
+	if mode == "" {
+		return encoded, nil
+	}
+	switch format {
+	case JPEG:
+		return spliceJPEGMetadata(source, encoded, mode)
+	case PNG:
+		return splicePNGMetadata(source, encoded)
+	default:
+		return nil, newUnsupportedFormatError("metadata=keep/copyright is supported for JPEG and PNG output only")
+	}
+}
+
+func jpegMetadataSegments(source []byte) [][]byte {
+	var out [][]byte
+	if len(source) < 4 || source[0] != 0xFF || source[1] != 0xD8 {
+		return out
+	}
+	pos := 2
+	for pos+4 <= len(source) {
+		if source[pos] != 0xFF {
+			break
+		}
+		marker := source[pos+1]
+		if marker == 0xDA || marker == 0xD9 {
+			break
+		}
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			pos += 2
+			continue
+		}
+		segLen := int(binary.BigEndian.Uint16(source[pos+2 : pos+4]))
+		if segLen < 2 || pos+2+segLen > len(source) {
+			break
+		}
+		payload := source[pos+4 : pos+2+segLen]
+		keep := marker == 0xEB || marker == 0xED ||
+			(marker == 0xE1 && (bytes.HasPrefix(payload, []byte("http://ns.adobe.com/xap/1.0/")) ||
+				bytes.HasPrefix(payload, []byte("http://ns.adobe.com/xmp/extension/"))))
+		if keep {
+			out = append(out, append([]byte(nil), source[pos:pos+2+segLen]...))
+		}
+		pos += 2 + segLen
+	}
+	return out
+}
+
+func sourceEXIFSegment(source []byte) []byte {
+	if len(source) < 4 || source[0] != 0xFF || source[1] != 0xD8 {
+		return nil
+	}
+	pos := 2
+	for pos+4 <= len(source) {
+		if source[pos] != 0xFF {
+			return nil
+		}
+		marker := source[pos+1]
+		if marker == 0xDA || marker == 0xD9 {
+			return nil
+		}
+		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			pos += 2
+			continue
+		}
+		segLen := int(binary.BigEndian.Uint16(source[pos+2 : pos+4]))
+		if segLen < 2 || pos+2+segLen > len(source) {
+			return nil
+		}
+		if marker == 0xE1 && bytes.HasPrefix(source[pos+4:], []byte("Exif\x00\x00")) {
+			return append([]byte(nil), source[pos:pos+2+segLen]...)
+		}
+		pos += 2 + segLen
+	}
+	return nil
+}
+
+func spliceJPEGMetadata(source, encoded []byte, mode string) ([]byte, error) {
+	if len(encoded) < 2 || encoded[0] != 0xFF || encoded[1] != 0xD8 {
+		return nil, newEncodeError("encoded JPEG is missing SOI")
+	}
+	segments := jpegMetadataSegments(source)
+	if mode == "keep" {
+		if exif := sourceEXIFSegment(source); exif != nil {
+			segments = append([][]byte{exif}, segments...)
+		}
+	}
+	total := len(encoded)
+	for _, seg := range segments {
+		total += len(seg)
+	}
+	out := make([]byte, 0, total)
+	out = append(out, encoded[:2]...)
+	for _, seg := range segments {
+		out = append(out, seg...)
+	}
+	out = append(out, encoded[2:]...)
+	return out, nil
+}
+
+func splicePNGMetadata(source, encoded []byte) ([]byte, error) {
+	pngSig := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	iend := []byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82}
+	if len(source) < 8 || !bytes.Equal(source[:8], pngSig) || len(encoded) < 12 {
+		return nil, newEncodeError("encoded or source PNG is malformed")
+	}
+	if !bytes.HasSuffix(encoded, iend) {
+		return nil, newEncodeError("encoded PNG is missing IEND")
+	}
+	var chunks []byte
+	pos := 8
+	for pos+12 <= len(source) {
+		length := int(binary.BigEndian.Uint32(source[pos : pos+4]))
+		if length < 0 || pos+12+length > len(source) {
+			return nil, newEncodeError("malformed source PNG chunk")
+		}
+		kind := string(source[pos+4 : pos+8])
+		switch kind {
+		case "tEXt", "iTXt", "zTXt", "eXIf", "caBX":
+			chunks = append(chunks, source[pos:pos+12+length]...)
+		}
+		pos += 12 + length
+	}
+	iendStart := len(encoded) - 12
+	out := make([]byte, 0, len(encoded)+len(chunks))
+	out = append(out, encoded[:iendStart]...)
+	out = append(out, chunks...)
+	out = append(out, encoded[iendStart:]...)
+	return out, nil
+}

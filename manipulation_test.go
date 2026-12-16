@@ -824,6 +824,21 @@ func TestFacePositionUsesSkinRegion(t *testing.T) {
 	}
 }
 
+func TestMetadataModeQueryContract(t *testing.T) {
+	t.Parallel()
+	parsed, _, err := image.ParseTransform("metadata=keep")
+	if err != nil || parsed.MetadataMode() != "keep" || parsed.Query() != "metadata=keep" {
+		t.Fatalf("metadata parsed = %q, %q, %v", parsed.MetadataMode(), parsed.Query(), err)
+	}
+	parsed, _, err = image.ParseTransform("metadata=copyright")
+	if err != nil || parsed.MetadataMode() != "copyright" {
+		t.Fatalf("metadata=copyright = %q, %v", parsed.MetadataMode(), err)
+	}
+	if _, _, err := image.ParseTransform("metadata=bogus"); !errors.Is(err, image.ErrInvalidParameter) {
+		t.Fatalf("bad metadata err = %v", err)
+	}
+}
+
 func TestBorderRadiusPadAndOverlayQueryContract(t *testing.T) {
 	t.Parallel()
 	tr := image.NewTransform().Width(10).Border(2, image.RGB(255, 0, 0)).Radius(3).Pad(1, 2, 3, 4).Overlay("logo.png", 50, image.TopLeft, 4, 5)
